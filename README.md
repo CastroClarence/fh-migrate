@@ -78,7 +78,7 @@ command again: everything already created is recognized and skipped.
 | `--invite-missing` | When **creating** a team, invite its source members who aren't in the target (`invite_emails`). They join the team when they accept. Rotations and policies created in the same run still leave them out, so run the import again after they accept. This does nothing for teams that already exist. |
 | `--keep-slack` | Link a team's Slack channel using the source's Slack channel ID. Use it only when both orgs are connected to the **same** Slack workspace. |
 | `--no-overrides` | Don't copy upcoming schedule overrides. |
-| `--include-externally-managed` | Also create services and functionalities that an integration manages, such as ServiceNow or GitHub (they have `external_resources` in the source). They're created as plain copies without the integration link. **By default they're skipped**, and an entry the integration has already imported into the target is reused. See [Integration-managed catalogs](#integration-managed-catalogs-servicenow-and-others). |
+| `--include-externally-managed` | Also create services and functionalities that an integration manages, such as ServiceNow or GitHub (they have `external_resources` in the source). They're created as plain copies without the integration link. **By default they're skipped**, and an entry with the same name already in the target is reused. See [Integration-managed catalogs](#integration-managed-catalogs-servicenow-and-others). |
 | `--allow-same-org` | Turn off the check that refuses to run when source and target are the same org. Meant for testing only. |
 
 ### Bundle layout
@@ -159,28 +159,28 @@ are copied from import time onward.
 
 ### Integration-managed catalogs (ServiceNow and others)
 
-Some services and functionalities are created and kept up to date by an integration, such as a
-ServiceNow catalog import. The source export shows this as `external_resources` (connection
-type, the record's `remote_id`).
+Some services and functionalities in the source are linked to an integration, such as
+ServiceNow or GitHub. The source export shows this as `external_resources` (connection type,
+the record's `remote_id`). The tool never copies that link.
 
-**By default** they're left to the integration and never created by this tool. Recommended order:
+**By default** the tool doesn't create these entries:
 
-1. Connect the integration (ServiceNow, …) in the target org and run its catalog import.
-2. Run the migration:
-   - an entry the integration already created (same name, ignoring case) is **reused**, and
-     runbooks, rules and other services point at it
-   - an entry not in the target yet is **skipped** and listed in the report
-3. If anything was skipped, finish the integration import, then run the import again. Skipped
-   entries resolve on the next run, because nothing else is recreated.
+- if the target already has an entry with the same name (ignoring case), it's **reused** as-is,
+  and runbooks, rules and other services point at it. FireHydrant-side settings from the source
+  (owner team, responding teams, tier, labels, links to functionalities and environments)
+  **aren't applied**, because the tool never updates existing objects.
+- otherwise it's **skipped**: it isn't created, references to it are dropped or left unmapped,
+  and it's listed in the report. If an entry with that name appears in the target later, running
+  the import again reuses it, and nothing else is recreated.
 
-The trade-off: FireHydrant-side settings on these entries (owner team, responding teams, tier,
-labels, links to functionalities and environments) **aren't applied**, because the tool never
-updates existing objects. Set them by hand afterwards. The report lists every reused entry.
+**With `--include-externally-managed`** the tool also creates them, as plain services without the
+integration link, with their source settings.
 
-**With `--include-externally-managed`** the tool also creates them, as plain services that
-aren't linked to the integration, and keeps their source settings. Use it only when the
-integration won't be connected in the target. Otherwise they won't sync, and a later catalog
-import will probably create a second copy of each.
+**Not tested:** how FireHydrant integrations behave around migrated entries. That includes
+whether a catalog import in the target keeps reused entries up to date, adopts or duplicates
+entries created by this tool, or behaves differently depending on whether it runs before or
+after the migration. Check this with the integration in a sandbox before relying on either mode
+for a customer.
 
 ## Safety and approval
 
@@ -261,10 +261,10 @@ To bring a source change into an object that already exists, delete the target c
   hand-offs. Export again just before importing.
 - **Rotations with no members** in the source are created empty.
 - **Runbook action matching** depends on both orgs offering the same integration and action slugs.
-- **Integration-managed services** (ServiceNow, GitHub, …) are skipped by default and left to the
-  integration's own import. Their FireHydrant-side settings (owner, teams, tier) aren't carried
-  over. `--include-externally-managed` copies them instead, but without the integration link,
-  which the tool can't recreate (see
+- **Integration-managed services** (ServiceNow, GitHub, …) are skipped by default, or reused if
+  one with the same name is already in the target. Their FireHydrant-side settings (owner,
+  teams, tier) aren't carried over. `--include-externally-managed` copies them instead, without
+  the integration link. How integrations treat either result hasn't been tested (see
   [Integration-managed catalogs](#integration-managed-catalogs-servicenow-and-others)).
 
 ## API behavior that differs from the spec

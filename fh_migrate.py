@@ -285,8 +285,8 @@ class Importer:
             existing = {x["name"].lower(): x["id"] for x in self.tlist("catalog-entries", lop)}
             for x in self.load(file):
                 if self.skip_external and x.get("external_resources"):
-                    # leave integration-managed entries to the integration (e.g. a ServiceNow import);
-                    # if the integration already created one with this name, point references at it
+                    # don't create integration-linked entries (e.g. ServiceNow); if the target already
+                    # has one with this name, point references at it
                     tid = existing.get(x["name"].lower())
                     types = sorted({r.get("connection_type") or "?" for r in x["external_resources"]})
                     if tid:
@@ -312,15 +312,15 @@ class Importer:
                             ("catalog-entries", cop), data=body)
         if external:
             self.warn(f"{len(external)} catalog entries had external resource links (e.g. PagerDuty, ServiceNow) "
-                      f"that are not copied (created as plain copies because of --include-externally-managed); "
-                      f"they will not sync, and a later integration import may duplicate them: {', '.join(external)}")
+                      f"that are not copied; they were created as plain copies because of "
+                      f"--include-externally-managed: {', '.join(external)}")
         if adopted:
             self.warn(f"{len(adopted)} integration-managed catalog entries already exist in the target and were "
                       f"reused as-is; owner, teams and tier from the source are not applied: {', '.join(adopted)}")
         if skipped:
-            self.warn(f"{len(skipped)} integration-managed catalog entries were skipped and are not in the target yet. "
-                      f"Run the integration's catalog import, then run this import again so references to them "
-                      f"resolve: {', '.join(skipped)}")
+            self.warn(f"{len(skipped)} integration-managed catalog entries were skipped and are not in the target; "
+                      f"references to them are dropped or left unmapped. Use --include-externally-managed to "
+                      f"create them as plain copies: {', '.join(skipped)}")
 
     # ---- teams
     def teams(self):
@@ -681,8 +681,8 @@ def main(argv=None):
     i.add_argument("--no-overrides", action="store_true", help="do not copy upcoming schedule overrides")
     i.add_argument("--include-externally-managed", action="store_true",
                    help="also create services/functionalities that an integration (e.g. ServiceNow) manages, "
-                        "as plain copies without the integration link. By default they are left to the "
-                        "integration, and its copy is reused if it already exists in the target")
+                        "as plain copies without the integration link. By default they are skipped, or "
+                        "reused if an entry with the same name already exists in the target")
     i.add_argument("--allow-same-org", action="store_true", help="allow source and target to be one org (testing)")
     a = ap.parse_args(argv)
 

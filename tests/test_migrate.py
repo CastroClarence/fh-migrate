@@ -215,9 +215,9 @@ class MigrationTest(unittest.TestCase):
         self.assertNotIn(ledger, ids)
         self.assertIn("skipped  service: Ledger (managed by service_now)", out)
         rule = t["rules"][next(x["id"] for x in t["teams"] if x["name"] == "SRE")][0]
-        self.assertIn(billing_tgt, rule["expression"], "references resolve to the integration's copy")
+        self.assertIn(billing_tgt, rule["expression"], "references resolve to the existing same-named entry")
         report = (self.bundle / "report.md").read_text()
-        self.assertIn("were skipped and are not in the target yet", report)
+        self.assertIn("were skipped and are not in the target", report)
         self.assertIn("reused as-is", report)
 
         # opting in creates Ledger as a plain copy, and still doesn't duplicate Billing
