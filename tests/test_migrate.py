@@ -227,6 +227,28 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(sorted(s["name"] for s in self.target()["services"]), ["Ledger", "billing", "checkout"])
         self.assertIn("--include-externally-managed", out)
 
+    def test_only_teams_keeps_incident_roles(self):
+        import copy
+        src, tgt = copy.deepcopy(SOURCE), copy.deepcopy(TARGET)
+        scribe = "00000000-0000-4000-8000-00000000cc01"
+        src["incident_roles"].append({"id": scribe, "name": "Scribe", "summary": "notes"})
+        src["teams"][0]["memberships"][1]["default_incident_role"] = {"id": scribe, "name": "Scribe"}
+        role_tgt = "11111111-0000-4000-8000-00000000dd01"
+        tgt["incident_roles"] = [{"id": role_tgt, "name": "commander"}]   # matched ignoring case
+        (self.tmp / "src.json").write_text(json.dumps(src))
+        (self.tmp / "tgt.json").write_text(json.dumps(tgt))
+
+        self.run_tool("export", "--bundle", str(self.bundle))
+        out = self.run_tool("import", "--bundle", str(self.bundle), "--apply", "--only", "teams").stdout
+        t = self.target()
+        sre = next(x for x in t["teams"] if x["name"] == "SRE")
+        roles = {m["user"]["id"]: (m.get("default_incident_role") or {}).get("id") for m in sre["memberships"]}
+        self.assertEqual(roles[T["ua"]], role_tgt, "Commander kept via name match without the catalog section")
+        self.assertIsNone(roles[T["ub"]], "Scribe isn't in the target, so it's left off")
+        self.assertIn("default incident role 'Scribe' is not in the target", out)
+        self.assertEqual(t["incident_roles"], tgt["incident_roles"], "--only teams creates no roles")
+        self.assertEqual(t["services"], [], "--only teams touches no catalog entries")
+
     def test_refuses_same_org(self):
         self.run_tool("export", "--bundle", str(self.bundle))
         p = self.run_tool("import", "--bundle", str(self.bundle), ok=False, FH_TARGET_TOKEN="src")

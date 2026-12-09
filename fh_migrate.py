@@ -245,6 +245,17 @@ class Importer:
             self.warn(f"{where}: unknown user {src_id}")
         return tid
 
+    def map_incident_roles(self):
+        """Match incident roles by name on every run, like users, so a run without the
+        catalog section (e.g. --only teams) still keeps members' default roles."""
+        tgt_roles = {(r.get("name") or "").lower(): r["id"] for r in self.tlist("incident-settings", "list_incident_roles")}
+        self.role_names = {}
+        for r in self.load("incident_roles"):
+            self.role_names[r["id"]] = r.get("name") or r["id"]
+            tid = tgt_roles.get((r.get("name") or "").lower())
+            if tid and not self.m(r["id"]):
+                self.ids[r["id"]] = tid
+
     # ---- catalog / incident settings
     def catalog(self):
         print("Incident settings and catalog")
@@ -338,6 +349,10 @@ class Importer:
                     role = (ms.get("default_incident_role") or {}).get("id")
                     if role and self.m(role):
                         entry["incident_role_id"] = self.m(role)
+                    elif role:
+                        rname = (ms.get("default_incident_role") or {}).get("name") or self.role_names.get(role, role)
+                        self.warn(f"team {t['name']}: default incident role '{rname}' is not in the target; "
+                                  f"member added without it (run the catalog section, or create the role)")
                     members.append(entry)
                 elif self.invite_missing and self.missing_users.get(uid):
                     invites.append(self.missing_users[uid])
@@ -631,6 +646,7 @@ class Importer:
     # ---- driver
     def run(self):
         self.map_users()
+        self.map_incident_roles()
         steps = [("catalog", self.catalog), ("teams", self.teams), ("catalog", self.catalog_owned),
                  ("webhook_targets", self.webhook_targets), ("schedules", self.schedules),
                  ("escalation_policies", self.escalation_policies), ("signal_rules", self.signal_rules),
