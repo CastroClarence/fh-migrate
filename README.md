@@ -1,0 +1,364 @@
+# fh-migrate
+
+Copies FireHydrant configuration from one organization to another: teams, on-call schedules,
+escalation policies, signal rules, runbooks and the service catalog. It drives
+[`fhcli`](https://github.com/freshworks-oss/fhcli) and uses only the Python standard library.
+
+It's a **one-way, create-only copy**. It never updates or deletes anything in the target. Read
+[Safety and approval](#safety-and-approval) and [Limitations](#limitations) before running it
+against a customer org.
+
+- [Requirements](#requirements)
+- [Usage](#usage)
+- [What it copies](#what-it-copies)
+- [How it works](#how-it-works)
+- [Safety and approval](#safety-and-approval)
+- [Limitations](#limitations)
+- [API behavior that differs from the spec](#api-behavior-that-differs-from-the-spec)
+- [Testing](#testing)
+- [Using it from an AI agent](#using-it-from-an-ai-agent)
+- [Roadmap](#roadmap)
+- [Repository hygiene](#repository-hygiene)
+
+## Requirements
+
+| | |
+|---|---|
+| Python | 3.9+ intended, with no third-party packages. Tests pass on **3.12 and 3.13**; older versions are untested. |
+| fhcli | **v0.1.0** tested. Install a release binary from [freshworks-oss/fhcli releases](https://github.com/freshworks-oss/fhcli/releases) and check it against `checksums.txt`. The tool looks for `fhcli` on `PATH`, then `~/.local/bin/fhcli`; set `FHCLI=/path/to/fhcli` to override. |
+| Tokens | One API token per org (bot tokens recommended). **The minimum role needed hasn't been established yet.** The live tests used tokens that could read and write all the resources listed below. |
+
+## Usage
+
+Credentials come from the environment, never from command-line arguments. Keep them in a file
+that only you can read rather than in your shell history:
+
+```bash
+cat ~/.config/fh-migrate/tokens.env
+# export FH_SOURCE_TOKEN=fhb-...
+# export FH_TARGET_TOKEN=fhb-...
+# export FH_SOURCE_HOST=https://api.eu.firehydrant.io   # only for non-US regions
+# export FH_TARGET_HOST=...
+```
+
+```bash
+set -a; . ~/.config/fh-migrate/tokens.env; set +a
+```
+
+**1. Export** the source org into a bundle directory. This only reads.
+
+```bash
+python3 fh_migrate.py export --bundle ./acme-bundle
+```
+
+**2. Dry run** against the target. This reads the target and writes nothing to it.
+
+```bash
+python3 fh_migrate.py import --bundle ./acme-bundle
+```
+
+It produces `report-dry-run.md`, plus `plan/NNNN_<kind>.json` containing the exact request body
+for each create. Read the report's "Needs attention" section.
+
+**3. Apply.**
+
+```bash
+python3 fh_migrate.py import --bundle ./acme-bundle --apply
+```
+
+It produces `report.md` and `state.json`. If it fails partway, fix the cause and run the same
+command again: everything already created is recognized and skipped.
+
+### Flags (`import`)
+
+| Flag | Effect |
+|---|---|
+| `--apply` | Write to the target. Without it, the run is a dry run. |
+| `--only a,b` | Run only these sections: `catalog`, `teams`, `webhook_targets`, `schedules`, `escalation_policies`, `signal_rules`, `runbooks`. User matching always runs. Sections that others depend on (for example teams, before schedules) must already be in `state.json` or the target. |
+| `--invite-missing` | When **creating** a team, invite its source members who aren't in the target (`invite_emails`). They join the team when they accept. Rotations and policies created in the same run still leave them out, so run the import again after they accept. This does nothing for teams that already exist. |
+| `--keep-slack` | Link a team's Slack channel using the source's Slack channel ID. Use it only when both orgs are connected to the **same** Slack workspace. |
+| `--no-overrides` | Don't copy upcoming schedule overrides. |
+| `--include-externally-managed` | Also create services and functionalities that an integration manages, such as ServiceNow or GitHub (they have `external_resources` in the source). They're created as plain copies without the integration link. **By default they're skipped**, and an entry the integration has already imported into the target is reused. See [Integration-managed catalogs](#integration-managed-catalogs-servicenow-and-others). |
+| `--allow-same-org` | Turn off the check that refuses to run when source and target are the same org. Meant for testing only. |
+
+### Bundle layout
+
+| File | Contents |
+|---|---|
+| `manifest.json` | Export time, source org name and ID, shift window |
+| `users.json`, `teams.json`, `schedules.json`, `escalation_policies.json`, `signal_rules.json`, `runbooks.json`, … | Raw API responses from the source org. Per-team resources are keyed by source team ID. |
+| `runbook_actions.json` | The source org's available runbook actions, used to match runbook steps |
+| `state.json` | Source ID → target ID map. Written during `--apply`. |
+| `report.md` / `report-dry-run.md` | Every action, plus a "Needs attention" list |
+| `plan/` | Request bodies from the last dry run |
+
+**The bundle is sensitive.** See [Safety and approval](#safety-and-approval).
+
+## What it copies
+
+| Section | Objects and fields | Existing object detected by |
+|---|---|---|
+| (always) | **Users** are matched by email, ignoring case. They're never created. `deleted-…@firehydrant.io` accounts are skipped. | email |
+| `catalog` | Severities (slug, description, position, color), priorities (slug, description, default), incident roles, environments | slug / name, whole org |
+| `teams` | Name, description, members, each member's default incident role | name, whole org |
+| `catalog` | Functionalities and services: owner team, responding teams, the links between services, functionalities and environments, labels, tier, links. Created after teams. | name, whole org |
+| `webhook_targets` | Signals webhook targets (name, URL, description) | name, whole org |
+| `schedules` | Schedules and every rotation: strategy, restrictions, time zone, color, Slack-notification settings, member order. Also overrides that end within 35 days of export. | name, within the team |
+| `escalation_policies` | Steps (user, schedule, team and webhook targets; timeout; round-robin distribution; priorities), repetitions, default flag, per-priority repetitions, hand-off to a team or to another policy | name, within the team |
+| `signal_rules` | Expression, target, incident type, notification priority override, incident condition, deduplication expiry | name, within the team |
+| `runbooks` | Name, type, summary, description, owner team, attachment rule, steps with full step settings, automatic/repeat/delay options and step conditions | name, whole org |
+
+**Incident types** are matched by name only and never created. A signal rule whose incident type
+isn't in the target is created without that link, and the run reports it.
+
+## How it works
+
+### Execution
+
+- Each API call is one `fhcli api <area> <operation>` subprocess. Request bodies go to its
+  stdin (`--data -`), and its JSON output is parsed.
+- The token goes into the subprocess through `FIREHYDRANT_API_TOKEN` in its environment, so it
+  never shows in `ps`. `FH_API_KEY`, `FH_API_HOST` and `FH_CONFIG_FILE` from your shell are
+  removed, so an existing setup can't redirect a call to the wrong org. Any token passed this way
+  overrides a stored `fhcli login`.
+- List calls are paged 100 at a time until the API's `pagination.next` runs out.
+- Calls run **one at a time**. That's fine for hundreds of objects and slow for thousands.
+
+### Import order
+
+Each step needs IDs created by the steps before it:
+
+1. **Users:** build the email → target user map
+2. **Catalog, part 1:** severities, priorities, incident roles, environments; match incident types by name
+3. **Teams**, including memberships and incident roles
+4. **Catalog, part 2:** functionalities and services, which reference teams
+5. **Signals webhook targets**
+6. **Schedules**, then map rotations by name, then copy overrides
+7. **Escalation policies**, created **without** hand-offs
+8. **Hand-offs**, set in a second pass, because a hand-off can point at a policy that isn't created yet
+9. **Signal rules**, which target policies, schedules, users and webhooks
+10. **Runbooks**, matching each step's action by `(integration slug, action slug)`, then read back to check the steps were stored
+
+### ID remapping
+
+- **Structured references** (owner, member, target, `action_id`, …) are looked up in the ID map.
+  An unmapped reference is **dropped** and reported, never sent with the source ID.
+- **IDs inside free text** are replaced with a UUID regex: signal rule CEL expressions, runbook
+  attachment rules (JSON logic) and runbook step settings. A UUID with no match is **left as it
+  is** and reported as "unmapped ID". These are usually integration-side IDs such as Jira
+  projects or Teams channels.
+
+### Schedule alignment
+
+Each rotation's `start_time` is the start of the shift that's on call when you **export**, and
+that person goes first in the member list. After the move, the same person is on call and
+hand-offs keep the same order and times. A member missing in the target becomes an unassigned
+slot (`create_unassigned_shifts`), so later shifts don't move. If no current shift is found, the
+rotation starts at import time and a warning is reported. Overrides that have already started
+are copied from import time onward.
+
+### Integration-managed catalogs (ServiceNow and others)
+
+Some services and functionalities are created and kept up to date by an integration, such as a
+ServiceNow catalog import. The source export shows this as `external_resources` (connection
+type, the record's `remote_id`).
+
+**By default** they're left to the integration and never created by this tool. Recommended order:
+
+1. Connect the integration (ServiceNow, …) in the target org and run its catalog import.
+2. Run the migration:
+   - an entry the integration already created (same name, ignoring case) is **reused**, and
+     runbooks, rules and other services point at it
+   - an entry not in the target yet is **skipped** and listed in the report
+3. If anything was skipped, finish the integration import, then run the import again. Skipped
+   entries resolve on the next run, because nothing else is recreated.
+
+The trade-off: FireHydrant-side settings on these entries (owner team, responding teams, tier,
+labels, links to functionalities and environments) **aren't applied**, because the tool never
+updates existing objects. Set them by hand afterwards. The report lists every reused entry.
+
+**With `--include-externally-managed`** the tool also creates them, as plain services that
+aren't linked to the integration, and keeps their source settings. Use it only when the
+integration won't be connected in the target. Otherwise they won't sync, and a later catalog
+import will probably create a second copy of each.
+
+## Safety and approval
+
+**What protects you**
+
+- Import is a **dry run unless `--apply`** is given. Export never writes.
+- The tool **refuses** to run when source and target are the same org (by organization ID).
+- It **never updates or deletes** an existing object. The only update call it makes is to set the
+  hand-off on a policy it created in the same run. It contains no delete calls.
+- It never sends source IDs for structured references. Unmapped ones are dropped and reported.
+
+**What doesn't**
+
+- `--apply` is **all-or-nothing approval**. It doesn't stop to confirm anything, including
+  [adding objects into an existing team](#name-matching).
+- There's **no rollback.** Undoing a run means deleting objects by hand. `report.md` and
+  `state.json` list everything that was created.
+- **Secrets are copied.** Runbook step settings can contain secrets, such as the `hmac_secret`
+  of a "Send a webhook" step. They're written to the bundle on disk **and** created in the target.
+
+**Handling the bundle:** it contains user emails, org structure, org IDs and possibly secrets.
+Keep it in a private directory (`chmod 700`), never commit or attach it, and delete it when the
+migration is done. Rotate tokens after use.
+
+## Limitations
+
+### Name matching
+
+Whether an object "already exists" is decided only by its **name** (slug for severities and
+priorities), ignoring case, within the scope shown in [What it copies](#what-it-copies).
+`state.json` isn't used for this check. This has four consequences:
+
+1. **An unrelated object with the same name is reused, not replaced.** The source version isn't
+   copied, and new objects are linked to the target's version. Example from the live test: the
+   target already had a runbook named "Default", so the source's 4-step "Default" runbook wasn't
+   copied.
+2. **Objects are added into existing teams with no confirmation.** If the target already has a
+   team named "SRE", its settings and members stay as they are, but the source's SRE schedules,
+   policies and rules are created inside it, even if it's a different group of people.
+3. **Names that differ only by case collide.** On a re-run, "Primary" and "primary" both map to
+   one target object, so references can point at the wrong one.
+4. **Renaming creates duplicates.** Rename an object in either org and re-run: a second copy is
+   created, and the old one is orphaned.
+
+To bring a source change into an object that already exists, delete the target copy and run again.
+
+### Not possible through the API (manual work)
+
+- **Users** can only be invited, not created. Missing users are left out of teams, become
+  unassigned slots in rotations, and are dropped from policy steps. A step with no targets left
+  is dropped.
+- **Integrations** (Slack, Microsoft Teams, Jira, PagerDuty, ServiceNow, Zoom, Freshservice, …)
+  must be reconnected in the target. Runbook steps whose integration action isn't available
+  there are dropped and listed.
+- **Slack and Microsoft Teams channel targets** in policies are dropped, because the API rejects
+  channel IDs from another org. Team Slack channels are only linked with `--keep-slack`.
+- **Policies without steps** can't be created. Policies with no steps in the source, or none left
+  after dropping, are skipped and reported.
+- **Integration-specific IDs in step settings** are copied unchanged and reported as "unmapped
+  ID". Re-pick them in the UI.
+- **Secrets the API doesn't return:** webhook signing keys, Signals ingest URLs and event-source
+  keys. These are new in the target.
+- **History:** past shifts, incidents, retrospectives, alerts and audit logs.
+
+### Not implemented (possible through the API)
+
+- Creating incident types (they're only matched by name)
+- Status pages, workflows, custom fields, the severity matrix, checklist and retrospective
+  templates, call routes, notification policies, alert grouping, email targets, heartbeats, team
+  support hours, ticketing settings, SCIM groups and webhooks (other than Signals webhook targets)
+- Overrides that end more than 35 days after export
+
+### Behavior to be aware of
+
+- **One-way, one-shot.** There's no sync. Export again to pick up source changes, and remember
+  that existing objects won't be updated.
+- **Schedules are aligned to export time.** A long gap between export and import can shift
+  hand-offs. Export again just before importing.
+- **Rotations with no members** in the source are created empty.
+- **Runbook action matching** depends on both orgs offering the same integration and action slugs.
+- **Integration-managed services** (ServiceNow, GitHub, …) are skipped by default and left to the
+  integration's own import. Their FireHydrant-side settings (owner, teams, tier) aren't carried
+  over. `--include-externally-managed` copies them instead, but without the integration link,
+  which the tool can't recreate (see
+  [Integration-managed catalogs](#integration-managed-catalogs-servicenow-and-others)).
+
+## API behavior that differs from the spec
+
+These were found in live runs against fhcli v0.1.0's bundled OpenAPI spec. Keep them in mind
+when changing the code.
+
+| Behavior | Spec says | API actually does | How the code handles it |
+|---|---|---|---|
+| Runbook step settings | `config` isn't in the create/update body | Accepts and stores `config` | Sends it, then reads the runbook back to confirm |
+| Policy hand-off on read | — | Nested: `{"id": …, "target": {"type", "id", …}}` | Reads `target`. It writes the flat `target_type`/`target_id` form. |
+| Unassigned rotation slot | — | The member reads back as `null` | Treated as an unassigned slot |
+| Channel targets | Accepted target types | Channel IDs from another org are rejected ("was not found") | Dropped and reported |
+| Policy steps | Optional | "steps must be present" | Policies with no steps are skipped |
+| Severities and priorities | — | Keyed by `slug`, with no `id` | Uses `slug` as the ID |
+
+## Testing
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests run in about 7 seconds and need no tokens.
+
+`tests/mock_fhcli.py` stands in for `fhcli`. Each token is a fake org stored as JSON, pages are
+capped at 2 items to exercise pagination, and responses use the live shapes from the table above.
+`tests/test_migrate.py` runs export → dry run → apply → re-run and checks:
+
+- the dry run writes nothing
+- users match by email, ignoring case
+- ID remapping is correct everywhere, including CEL expressions, JSON logic and step settings
+- rotation order is kept, including a `null` member
+- only future overrides are copied
+- policy targets and hand-offs point at the right objects
+- runbook steps for a missing integration are dropped
+- a re-run creates nothing
+- by default, a managed service missing from the target is skipped, and one the integration
+  already imported (matched ignoring case) is reused without being duplicated, with a signal
+  rule's expression pointing at it; with `--include-externally-managed`, the missing one is
+  created as a plain copy
+- it refuses when source and target are the same org, or a token is missing
+
+**Live runs (December 10, 2026):** a real org was copied to a separate sandbox org, then read back
+and compared:
+
+- 4 teams, 49 catalog entries, 3 schedules with overrides, 3 policies, 1 signal rule, 9 runbooks
+- **Teams:** memberships match.
+- **Rotations:** members, strategy and time zone match; the same person is on call; shift times
+  and order are identical, including a rotation with one member missing in the target, whose
+  turns became unassigned slots.
+- **Overrides:** all upcoming overrides were copied.
+- **Policies:**
+  - schedule targets work, including a schedule owned by another team
+  - hand-offs to a team and to another team's policy are set
+  - a step whose only user is missing is dropped and the other steps kept
+- **Runbooks:** all steps were stored, with settings identical value for value.
+- **Re-runs:** created nothing new.
+
+The six behaviors in the previous section were found during these runs. Not yet tested live:
+orgs with thousands of objects, non-US regions, `--invite-missing`, `--keep-slack`, and the
+skipping of integration-managed catalog entries (only a dry run on the live source data). The live
+runs above used the earlier default, which created those entries as plain copies.
+
+## Using it from an AI agent
+
+The tool works under an agent such as Claude Code: it's non-interactive, dry runs are safe to
+repeat, it exits non-zero with an `fhcli error: …` message on failure, and the reports are plain
+Markdown. Rules for agent use:
+
+- **Tokens never go into the conversation.** Load them from a file only you can read, or from a
+  secrets manager.
+- **A person approves `--apply`.** The agent runs the dry run, summarizes "Needs attention" and
+  the plan, and waits for a go-ahead. Apply has no confirmation of its own.
+- **Deleting target objects** (for example to re-copy a changed object) needs a separate,
+  explicit approval for each object.
+- Output is human-readable text, so agents parse `report*.md` and `state.json` rather than stdout.
+
+## Roadmap
+
+These are known gaps, roughly in priority order:
+
+1. **Guard for merging into existing teams.** The dry run would list existing teams that would
+   receive new objects, and apply would refuse without `--merge-into-existing`.
+2. **Match by stored ID first**, using `state.json` before falling back to names, so renames don't
+   duplicate. Also flag name matches whose content differs.
+3. **`--update-existing`** to patch existing objects instead of skipping them.
+4. **`--json`** machine-readable summary on stdout.
+5. **More resources:** incident types, custom fields, the severity matrix, templates,
+   notification policies, call routes.
+6. **A Claude Code skill** that packages the export → dry run → review → apply → verify workflow.
+7. **Speed:** parallel reads during export.
+
+## Repository hygiene
+
+- The `.gitignore` excludes bundles, `state.json`, reports, `plan/`, `*.env` and `__pycache__/`.
+  **Never commit a bundle**, even from a sandbox: it holds real emails and can hold secrets.
+- Don't add a copy of fhcli to the repo. Use the upstream releases.

@@ -1,0 +1,17 @@
+# Migration bundles hold real user emails, org IDs and possibly secrets. Never commit them.
+live/
+*bundle*/
+state.json
+report.md
+report-dry-run.md
+plan/
+rerun.log
+
+# Credentials
+*.env
+.env*
+tokens*
+
+# Python
+__pycache__/
+*.pyc
