@@ -69,6 +69,12 @@ python3 fh_migrate.py import --bundle ./acme-bundle --apply
 It produces `report.md` and `state.json`. If it fails partway, fix the cause and run the same
 command again: everything already created is recognized and skipped.
 
+### Flags (`export`)
+
+| Flag | Effect |
+|---|---|
+| `--override-days N` | Copy schedule overrides starting up to N days after export. Default 365. The API accepts any window length; overrides beyond it are not exported. |
+
 ### Flags (`import`)
 
 | Flag | Effect |
@@ -104,7 +110,7 @@ command again: everything already created is recognized and skipped.
 | `teams` | Name, description, members, each member's default incident role | name, whole org |
 | `catalog` | Functionalities and services: owner team, responding teams, the links between services, functionalities and environments, labels, tier, links. Created after teams. | name, whole org |
 | `webhook_targets` | Signals webhook targets (name, URL, description) | name, whole org |
-| `schedules` | Schedules and every rotation: strategy, restrictions, time zone, color, Slack-notification settings, member order. Also overrides that end within 35 days of export. | name, within the team |
+| `schedules` | Schedules and every rotation: strategy, restrictions, time zone, color, Slack-notification settings, member order. Also upcoming overrides: those starting within 365 days of export by default (`export --override-days N`). | name, within the team |
 | `escalation_policies` | Steps (user, schedule, team and webhook targets; timeout; round-robin distribution; priorities), repetitions, default flag, per-priority repetitions, hand-off to a team or to another policy | name, within the team |
 | `signal_rules` | Expression, target, incident type, notification priority override, incident condition, deduplication expiry | name, within the team |
 | `runbooks` | Name, type, summary, description, owner team, attachment rule, steps with full step settings, automatic/repeat/delay options and step conditions | name, whole org |
@@ -252,7 +258,7 @@ To bring a source change into an object that already exists, delete the target c
 - Status pages, workflows, custom fields, the severity matrix, checklist and retrospective
   templates, call routes, notification policies, alert grouping, email targets, heartbeats, team
   support hours, ticketing settings, SCIM groups and webhooks (other than Signals webhook targets)
-- Overrides that end more than 35 days after export
+- Overrides starting further ahead than `--override-days` (default 365)
 
 ### Behavior to be aware of
 
@@ -276,6 +282,7 @@ when changing the code.
 | Behavior | Spec says | API actually does | How the code handles it |
 |---|---|---|---|
 | Runbook step settings | `config` isn't in the create/update body | Accepts and stores `config` | Sends it, then reads the runbook back to confirm |
+| Schedule read window | Shifts and overrides for the requested window | Overrides: any window length (tested to 2 years). Generated shifts stop at about 180 days, with no error. | Only overrides use the long window; shifts are used just to find who is on call now. |
 | Policy hand-off on read | — | Nested: `{"id": …, "target": {"type", "id", …}}` | Reads `target`. It writes the flat `target_type`/`target_id` form. |
 | Unassigned rotation slot | — | The member reads back as `null` | Treated as an unassigned slot |
 | Channel targets | Accepted target types | Channel IDs from another org are rejected ("was not found") | Dropped and reported |
@@ -306,6 +313,7 @@ capped at 2 items to exercise pagination, and responses use the live shapes from
   already imported (matched ignoring case) is reused without being duplicated, with a signal
   rule's expression pointing at it; with `--include-externally-managed`, the missing one is
   created as a plain copy
+- `--override-days` limits which overrides are exported (the mock filters overrides by window, like the API)
 - `--only teams` keeps a member's default incident role by name match, warns about a role missing
   from the target, and creates no roles or catalog entries
 - it refuses when source and target are the same org, or a token is missing
@@ -326,7 +334,7 @@ and compared:
 - **Runbooks:** all steps were stored, with settings identical value for value.
 - **Re-runs:** created nothing new.
 
-The six behaviors in the previous section were found during these runs. Not yet tested live:
+The seven behaviors in the previous section were found during these runs. Not yet tested live:
 orgs with thousands of objects, non-US regions, `--invite-missing`, `--keep-slack`, and the
 skipping of integration-managed catalog entries (only a dry run on the live source data). The live
 runs above used the earlier default, which created those entries as plain copies.

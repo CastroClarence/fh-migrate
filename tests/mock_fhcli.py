@@ -65,7 +65,19 @@ if op == "list_team_on_call_schedules":
     page(db["schedules"].get(team, [])); sys.exit()
 if op == "get_team_on_call_schedule":
     s = next((s for s in db["schedules"].get(team, []) if s["id"] == pos[1]), None)
-    out(s) if s else fail("404 schedule"); sys.exit()
+    if not s:
+        fail("404 schedule")
+    if flags.get("shift_time_window_end"):   # like the live API: only overrides that overlap the window
+        import copy
+        lo, hi = flags.get("shift_time_window_start", ""), flags["shift_time_window_end"]
+        def iso_key(x):   # compare as instants; fixtures and the tool format offsets differently
+            from datetime import datetime
+            return datetime.fromisoformat(x.replace("Z", "+00:00"))
+        s = copy.deepcopy(s)
+        for rot in s.get("rotations") or []:
+            rot["overrides"] = [o for o in rot.get("overrides") or []
+                                if iso_key(o["start_time"]) < iso_key(hi) and (not lo or iso_key(o["end_time"]) > iso_key(lo))]
+    out(s); sys.exit()
 if op == "list_team_escalation_policies":
     page(db["policies"].get(team, [])); sys.exit()
 if op == "list_team_signal_rules":

@@ -58,7 +58,8 @@ SOURCE = {
                 {"user": {"id": S["uc"]}, "start_time": iso(6), "end_time": iso(13)}],
             "overrides": [
                 {"user": {"id": S["uc"]}, "start_time": iso(2), "end_time": iso(3)},
-                {"user": {"id": S["uc"]}, "start_time": iso(-5), "end_time": iso(-4)}],
+                {"user": {"id": S["uc"]}, "start_time": iso(-5), "end_time": iso(-4)},
+                {"user": {"id": S["ub"]}, "start_time": iso(100), "end_time": iso(101)}],   # beyond 35 days
         }]}]},
     "policies": {S["sre"]: [
         {"id": S["pol1"], "name": "SRE default", "default": True, "repetitions": 1,
@@ -155,7 +156,7 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual([m["id"] for m in rot["members"]], [T["ub"], T["uc"], None, T["ua"]])
         self.assertEqual(rot["start_time"], iso(-1))
         self.assertEqual(rot["strategy"]["handoff_day"], "monday")
-        self.assertEqual(len(rot["overrides"]), 1, "only the future override is copied")
+        self.assertEqual(len(rot["overrides"]), 2, "future overrides within the default 365 days are copied; past ones aren't")
 
         # escalation policy targets and hand-off
         pol = next(p for p in t["policies"][sre["id"]] if p["name"] == "SRE default")
@@ -248,6 +249,15 @@ class MigrationTest(unittest.TestCase):
         self.assertIn("default incident role 'Scribe' is not in the target", out)
         self.assertEqual(t["incident_roles"], tgt["incident_roles"], "--only teams creates no roles")
         self.assertEqual(t["services"], [], "--only teams touches no catalog entries")
+
+    def test_override_days_limits_export(self):
+        self.run_tool("export", "--bundle", str(self.bundle), "--override-days", "35")
+        self.assertEqual(json.loads((self.bundle / "manifest.json").read_text())["shift_window_days"], 35)
+        self.run_tool("import", "--bundle", str(self.bundle), "--apply")
+        t = self.target()
+        sre = next(x for x in t["teams"] if x["name"] == "SRE")
+        rot = t["schedules"][sre["id"]][0]["rotations"][0]
+        self.assertEqual(len(rot["overrides"]), 1, "the override 100 days out is outside a 35-day export")
 
     def test_refuses_same_org(self):
         self.run_tool("export", "--bundle", str(self.bundle))

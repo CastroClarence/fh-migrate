@@ -25,7 +25,8 @@ import sys
 from pathlib import Path
 
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
-SHIFT_WINDOW_DAYS = 35  # how far ahead to read shifts and overrides when exporting schedules
+OVERRIDE_DAYS = 365  # default for --override-days: how far ahead to read overrides when exporting schedules.
+# The API returns overrides for any window length; generated shifts stop at about 180 days.
 SECTIONS = ["catalog", "teams", "webhook_targets", "schedules", "escalation_policies", "signal_rules", "runbooks"]
 
 
@@ -84,11 +85,11 @@ class Fh:
 
 # --------------------------------------------------------------------------- export
 
-def export(src: Fh, bundle: Path) -> None:
+def export(src: Fh, bundle: Path, days: int = OVERRIDE_DAYS) -> None:
     bundle.mkdir(parents=True, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     window = dict(shift_time_window_start=now.isoformat(),
-                  shift_time_window_end=(now + dt.timedelta(days=SHIFT_WINDOW_DAYS)).isoformat())
+                  shift_time_window_end=(now + dt.timedelta(days=days)).isoformat())
 
     def save(name, obj):
         (bundle / f"{name}.json").write_text(json.dumps(obj, indent=2, sort_keys=True))
@@ -97,7 +98,7 @@ def export(src: Fh, bundle: Path) -> None:
 
     print(f"Exporting from {src.label} …")
     who = src.whoami()
-    save("manifest", {"exported_at": now.isoformat(), "source": who, "shift_window_days": SHIFT_WINDOW_DAYS})
+    save("manifest", {"exported_at": now.isoformat(), "source": who, "shift_window_days": days})
     save("users", src.list_all("users", "list_users"))
     save("severities", src.list_all("incident-settings", "list_severities"))
     save("priorities", src.list_all("incident-settings", "list_priorities"))
@@ -688,6 +689,8 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd", required=True)
     e = sub.add_parser("export", help="read the source organization into a bundle directory")
     e.add_argument("--bundle", required=True, type=Path)
+    e.add_argument("--override-days", type=int, default=OVERRIDE_DAYS, metavar="N",
+                   help=f"copy schedule overrides starting up to N days ahead (default {OVERRIDE_DAYS})")
     i = sub.add_parser("import", help="copy a bundle into the target organization (dry run unless --apply)")
     i.add_argument("--bundle", required=True, type=Path)
     i.add_argument("--apply", action="store_true", help="actually write to the target org")
@@ -708,7 +711,7 @@ def main(argv=None):
 
     try:
         if a.cmd == "export":
-            export(connect("SOURCE", binary), a.bundle)
+            export(connect("SOURCE", binary), a.bundle, a.override_days)
             return
         only = {s.strip() for s in a.only.split(",") if s.strip()}
         if only - set(SECTIONS):
