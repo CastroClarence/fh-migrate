@@ -80,7 +80,7 @@ command again: everything already created is recognized and skipped.
 | Flag | Effect |
 |---|---|
 | `--apply` | Write to the target. Without it, the run is a dry run. |
-| `--only a,b` | Run only these sections: `catalog`, `teams`, `webhook_targets`, `schedules`, `escalation_policies`, `signal_rules`, `runbooks`. User and incident-role matching always run, so `--only teams` keeps members' default incident roles when the target has a role with the same name. Sections that others depend on (for example teams, before schedules) must already be in `state.json` or the target. |
+| `--only a,b` | Run only these sections: `incident_settings`, `catalog`, `teams`, `webhook_targets`, `schedules`, `escalation_policies`, `signal_rules`, `runbooks`. User, incident-role and incident-type matching always run, so `--only teams` keeps members' default incident roles when the target has a role with the same name. Sections that others depend on (for example teams, before schedules) must already be in `state.json` or the target. |
 | `--invite-missing` | When **creating** a team, invite its source members who aren't in the target (`invite_emails`). They join the team when they accept. Rotations and policies created in the same run still leave them out, so run the import again after they accept. This does nothing for teams that already exist. |
 | `--keep-slack` | Link a team's Slack channel using the source's Slack channel ID. Use it only when both orgs are connected to the **same** Slack workspace. |
 | `--no-overrides` | Don't copy upcoming schedule overrides. |
@@ -105,8 +105,10 @@ command again: everything already created is recognized and skipped.
 | Section | Objects and fields | Existing object detected by |
 |---|---|---|
 | (always) | **Users** are matched by email, ignoring case. They're never created. `deleted-…@firehydrant.io` accounts are skipped. | email |
-| (always) | **Incident roles** are matched by name, ignoring case, so team members keep their default role. They're only created by the `catalog` section. A member whose role isn't in the target is added without it, and a warning is reported. | name |
-| `catalog` | Severities (slug, description, position, color), priorities (slug, description, default), incident roles, environments | slug / name, whole org |
+| (always) | **Incident roles** are matched by name, ignoring case, so team members keep their default role. They're only created by the `incident_settings` section. A member whose role isn't in the target is added without it, and a warning is reported. | name |
+| (always) | **Incident types** are matched by name, so signal rules keep their incident type. They're never created. | name |
+| `incident_settings` | Severities (slug, description, position, color), priorities (slug, description, default), incident roles (name, summary, description). Leave it out of `--only` to keep the target's own settings untouched. | slug / name, whole org |
+| `catalog` | Environments (name, description) | name, whole org |
 | `teams` | Name, description, members, each member's default incident role | name, whole org |
 | `catalog` | Functionalities and services: owner team, responding teams, the links between services, functionalities and environments, labels, tier, links. Created after teams. | name, whole org |
 | `webhook_targets` | Signals webhook targets (name, URL, description) | name, whole org |
@@ -135,16 +137,17 @@ isn't in the target is created without that link, and the run reports it.
 
 Each step needs IDs created by the steps before it:
 
-1. **Users and incident roles:** build the email → target user map and the name → target role map
-2. **Catalog, part 1:** severities, priorities, incident roles, environments; match incident types by name
-3. **Teams**, including memberships and incident roles
-4. **Catalog, part 2:** functionalities and services, which reference teams
-5. **Signals webhook targets**
-6. **Schedules**, then map rotations by name, then copy overrides
-7. **Escalation policies**, created **without** hand-offs
-8. **Hand-offs**, set in a second pass, because a hand-off can point at a policy that isn't created yet
-9. **Signal rules**, which target policies, schedules, users and webhooks
-10. **Runbooks**, matching each step's action by `(integration slug, action slug)`, then read back to check the steps were stored
+1. **Users, incident roles and incident types:** build the email → target user map, and match roles and types by name
+2. **Incident settings:** severities, priorities, incident roles
+3. **Catalog, part 1:** environments
+4. **Teams**, including memberships and incident roles
+5. **Catalog, part 2:** functionalities and services, which reference teams
+6. **Signals webhook targets**
+7. **Schedules**, then map rotations by name, then copy overrides
+8. **Escalation policies**, created **without** hand-offs
+9. **Hand-offs**, set in a second pass, because a hand-off can point at a policy that isn't created yet
+10. **Signal rules**, which target policies, schedules, users and webhooks
+11. **Runbooks**, matching each step's action by `(integration slug, action slug)`, then read back to check the steps were stored
 
 ### ID remapping
 
@@ -313,6 +316,7 @@ capped at 2 items to exercise pagination, and responses use the live shapes from
   already imported (matched ignoring case) is reused without being duplicated, with a signal
   rule's expression pointing at it; with `--include-externally-managed`, the missing one is
   created as a plain copy
+- `incident_settings` is separate from `catalog`: either can run without touching the other's objects
 - `--override-days` limits which overrides are exported (the mock filters overrides by window, like the API)
 - `--only teams` keeps a member's default incident role by name match, warns about a role missing
   from the target, and creates no roles or catalog entries

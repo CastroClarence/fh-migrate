@@ -27,7 +27,7 @@ from pathlib import Path
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", re.I)
 OVERRIDE_DAYS = 365  # default for --override-days: how far ahead to read overrides when exporting schedules.
 # The API returns overrides for any window length; generated shifts stop at about 180 days.
-SECTIONS = ["catalog", "teams", "webhook_targets", "schedules", "escalation_policies", "signal_rules", "runbooks"]
+SECTIONS = ["incident_settings", "catalog", "teams", "webhook_targets", "schedules", "escalation_policies", "signal_rules", "runbooks"]
 
 
 class FhError(RuntimeError):
@@ -257,19 +257,37 @@ class Importer:
             if tid and not self.m(r["id"]):
                 self.ids[r["id"]] = tid
 
-    # ---- catalog / incident settings
-    def catalog(self):
-        print("Incident settings and catalog")
-        simple = [
+    def map_incident_types(self):
+        """Incident types are matched by name only, never created (their templates reference many
+        other objects). Runs on every import so signal rules keep their incident type."""
+        tgt_types = {t["name"].lower(): t["id"] for t in self.tlist("incident-settings", "list_incident_types")}
+        for t in self.load("incident_types"):
+            if t["name"].lower() in tgt_types:
+                self.ids[t["id"]] = tgt_types[t["name"].lower()]
+            elif self.want("signal_rules"):
+                self.warn(f"incident type '{t['name']}' is not in the target; create it by hand to keep rule links")
+
+    # ---- incident settings
+    def incident_settings(self):
+        print("Incident settings")
+        self.copy_simple([
             ("severity", "severities", "list_severities", "create_severity", "slug",
              ["slug", "description", "position", "color"]),
             ("priority", "priorities", "list_priorities", "create_priority", "slug",
              ["slug", "description", "default"]),
             ("incident role", "incident_roles", "list_incident_roles", "create_incident_role", "name",
              ["name", "summary", "description"]),
+        ])
+
+    # ---- catalog
+    def catalog(self):
+        print("Catalog")
+        self.copy_simple([
             ("environment", "environments", "list_environments", "create_environment", "name",
              ["name", "description"]),
-        ]
+        ])
+
+    def copy_simple(self, simple):
         for kind, file, lop, cop, key, fields in simple:
             area = "catalog-entries" if file == "environments" else "incident-settings"
             existing = {str(x.get(key)).lower(): x.get("id") or x.get(key) for x in self.tlist(area, lop)}
@@ -278,13 +296,6 @@ class Importer:
                 body = {f: x[f] for f in fields if x.get(f) not in (None, "")}
                 self.create(kind, x.get(key), src_id, existing.get(str(x.get(key)).lower()),
                             (area, cop), data=body)
-        # incident types are matched by name only (their templates reference many other objects)
-        tgt_types = {t["name"].lower(): t["id"] for t in self.tlist("incident-settings", "list_incident_types")}
-        for t in self.load("incident_types"):
-            if t["name"].lower() in tgt_types:
-                self.ids[t["id"]] = tgt_types[t["name"].lower()]
-            else:
-                self.warn(f"incident type '{t['name']}' is not in the target; create it by hand to keep rule links")
 
     def catalog_owned(self):
         """Functionalities and services reference teams, so they go after teams."""
@@ -353,7 +364,7 @@ class Importer:
                     elif role:
                         rname = (ms.get("default_incident_role") or {}).get("name") or self.role_names.get(role, role)
                         self.warn(f"team {t['name']}: default incident role '{rname}' is not in the target; "
-                                  f"member added without it (run the catalog section, or create the role)")
+                                  f"member added without it (run the incident_settings section, or create the role)")
                     members.append(entry)
                 elif self.invite_missing and self.missing_users.get(uid):
                     invites.append(self.missing_users[uid])
@@ -648,7 +659,9 @@ class Importer:
     def run(self):
         self.map_users()
         self.map_incident_roles()
-        steps = [("catalog", self.catalog), ("teams", self.teams), ("catalog", self.catalog_owned),
+        self.map_incident_types()
+        steps = [("incident_settings", self.incident_settings), ("catalog", self.catalog), ("teams", self.teams),
+                 ("catalog", self.catalog_owned),
                  ("webhook_targets", self.webhook_targets), ("schedules", self.schedules),
                  ("escalation_policies", self.escalation_policies), ("signal_rules", self.signal_rules),
                  ("runbooks", self.runbooks)]

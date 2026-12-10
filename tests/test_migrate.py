@@ -244,11 +244,29 @@ class MigrationTest(unittest.TestCase):
         t = self.target()
         sre = next(x for x in t["teams"] if x["name"] == "SRE")
         roles = {m["user"]["id"]: (m.get("default_incident_role") or {}).get("id") for m in sre["memberships"]}
-        self.assertEqual(roles[T["ua"]], role_tgt, "Commander kept via name match without the catalog section")
+        self.assertEqual(roles[T["ua"]], role_tgt, "Commander kept via name match without the incident_settings section")
         self.assertIsNone(roles[T["ub"]], "Scribe isn't in the target, so it's left off")
         self.assertIn("default incident role 'Scribe' is not in the target", out)
         self.assertEqual(t["incident_roles"], tgt["incident_roles"], "--only teams creates no roles")
         self.assertEqual(t["services"], [], "--only teams touches no catalog entries")
+
+    def test_incident_settings_section_is_separate(self):
+        self.run_tool("export", "--bundle", str(self.bundle))
+        self.run_tool("import", "--bundle", str(self.bundle), "--apply", "--only", "catalog,teams")
+        t = self.target()
+        self.assertEqual([s["slug"] for s in t["severities"]], ["SEV1"], "severities untouched without incident_settings")
+        self.assertEqual(t["priorities"], [], "priorities untouched without incident_settings")
+        self.assertEqual(t["incident_roles"], [], "incident roles untouched without incident_settings")
+        self.assertEqual([e["name"] for e in t["environments"]], ["prod"], "environments stay in catalog")
+        self.assertEqual(sorted(s["name"] for s in t["services"]), ["checkout"])
+        self.assertEqual(sorted(f["name"] for f in t["functionalities"]), ["Pay"])
+
+        self.run_tool("import", "--bundle", str(self.bundle), "--apply", "--only", "incident_settings")
+        t = self.target()
+        self.assertEqual(sorted(s["slug"] for s in t["severities"]), ["SEV1", "SEV2"])
+        self.assertEqual([p["slug"] for p in t["priorities"]], ["P1"])
+        self.assertEqual([r["name"] for r in t["incident_roles"]], ["Commander"])
+        self.assertEqual(len(t["services"]), 1, "incident_settings creates no catalog entries")
 
     def test_override_days_limits_export(self):
         self.run_tool("export", "--bundle", str(self.bundle), "--override-days", "35")
