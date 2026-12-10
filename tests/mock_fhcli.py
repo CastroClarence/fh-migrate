@@ -57,6 +57,8 @@ simple_lists = {"list_users": "users", "list_severities": "severities", "list_pr
                 "list_environments": "environments", "list_functionalities": "functionalities",
                 "list_services": "services", "list_signals_webhook_targets": "webhook_targets",
                 "list_runbook_actions": "runbook_actions", "list_teams": "teams", "list_runbooks": "runbooks"}
+if op == "list_lifecycle_phases":
+    out({"data": db.setdefault("lifecycle_phases", [])}); sys.exit()
 if op in simple_lists:
     page(db.setdefault(simple_lists[op], [])); sys.exit()
 
@@ -97,6 +99,18 @@ creates = {"create_incident_role": "incident_roles", "create_environment": "envi
            "create_signals_webhook_target": "webhook_targets"}
 if op in creates:
     o = new(body); db[creates[op]].append(o); save(); out(o); sys.exit()
+if op == "create_lifecycle_milestone":
+    ph = next((p for p in db.get("lifecycle_phases", []) if p["id"] == body["phase_id"]), None)
+    if not ph:
+        fail("404 phase")
+    if any(m.get("slug") == body.get("slug") for p in db["lifecycle_phases"] for m in p["milestones"]):
+        fail("422 slug has already been taken")
+    o = new(body); o.pop("phase_id")
+    pos = body.get("position", len(ph["milestones"]))
+    ph["milestones"].insert(pos, o)
+    for i, m in enumerate(ph["milestones"]):
+        m["position"] = i
+    save(); out(o); sys.exit()
 if op == "create_team":
     o = new({k: v for k, v in body.items() if k not in ("memberships", "invite_emails")})
     o["memberships"] = [{"user": {"id": m["user_id"]},

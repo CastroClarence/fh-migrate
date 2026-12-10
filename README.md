@@ -107,7 +107,7 @@ command again: everything already created is recognized and skipped.
 | (always) | **Users** are matched by email, ignoring case. They're never created. `deleted-…@firehydrant.io` accounts are skipped. | email |
 | (always) | **Incident roles** are matched by name, ignoring case, so team members keep their default role. They're only created by the `incident_settings` section. A member whose role isn't in the target is added without it, and a warning is reported. | name |
 | (always) | **Incident types** are matched by name, so signal rules keep their incident type. They're never created. | name |
-| `incident_settings` | Severities (slug, description, position, color), priorities (slug, description, default), incident roles (name, summary, description). Leave it out of `--only` to keep the target's own settings untouched. | slug / name, whole org |
+| `incident_settings` | Severities (slug, description, position, color), priorities (slug, description, default), incident roles (name, summary, description), lifecycle milestones (name, description, slug, phase, position, timestamp-on-create setting). Leave it out of `--only` to keep the target's own settings untouched. | slug / name, whole org; milestones by slug |
 | `catalog` | Environments (name, description) | name, whole org |
 | `teams` | Name, description, members, each member's default incident role | name, whole org |
 | `catalog` | Functionalities and services: owner team, responding teams, the links between services, functionalities and environments, labels, tier, links. Created after teams. | name, whole org |
@@ -138,7 +138,7 @@ isn't in the target is created without that link, and the run reports it.
 Each step needs IDs created by the steps before it:
 
 1. **Users, incident roles and incident types:** build the email → target user map, and match roles and types by name
-2. **Incident settings:** severities, priorities, incident roles
+2. **Incident settings:** severities, priorities, incident roles, then milestones (phases matched by type)
 3. **Catalog, part 1:** environments
 4. **Teams**, including memberships and incident roles
 5. **Catalog, part 2:** functionalities and services, which reference teams
@@ -262,6 +262,9 @@ To bring a source change into an object that already exists, delete the target c
   templates, call routes, notification policies, alert grouping, email targets, heartbeats, team
   support hours, ticketing settings, SCIM groups and webhooks (other than Signals webhook targets)
 - Overrides starting further ahead than `--override-days` (default 365)
+- Lifecycle phases (built in, matched by type; a custom phase missing from the target skips its milestones)
+- A milestone's "required before milestone X" rule: the API doesn't return it when listing
+- Settings of milestones that already exist (matched by slug, never updated; a differing timestamp setting is reported)
 
 ### Behavior to be aware of
 
@@ -316,6 +319,7 @@ capped at 2 items to exercise pagination, and responses use the live shapes from
   already imported (matched ignoring case) is reused without being duplicated, with a signal
   rule's expression pointing at it; with `--include-externally-managed`, the missing one is
   created as a plain copy
+- milestones are created in the matching phase at their source position, existing ones are reused, and a re-run creates nothing
 - `incident_settings` is separate from `catalog`: either can run without touching the other's objects
 - `--override-days` limits which overrides are exported (the mock filters overrides by window, like the API)
 - `--only teams` keeps a member's default incident role by name match, warns about a role missing
@@ -341,7 +345,8 @@ and compared:
 The seven behaviors in the previous section were found during these runs. Not yet tested live:
 orgs with thousands of objects, non-US regions, `--invite-missing`, `--keep-slack`, and the
 skipping of integration-managed catalog entries (only a dry run on the live source data). The live
-runs above used the earlier default, which created those entries as plain copies.
+runs above used the earlier default, which created those entries as plain copies. Milestone creation has
+only been checked by a dry run against live data: the create request follows the spec.
 
 ## Using it from an AI agent
 

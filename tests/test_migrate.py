@@ -17,7 +17,7 @@ iso = lambda d: (NOW + dt.timedelta(days=d)).isoformat()
 
 # fixed IDs so assertions can follow them
 S = {k: f"00000000-0000-4000-8000-{n:012d}" for n, k in enumerate(
-    "ua ub uc ud sre pay sched rot pol1 pol2 rule svc func env wh act_slack act_jira rb itype role".split(), 1)}
+    "ua ub uc ud sre pay sched rot pol1 pol2 rule svc func env wh act_slack act_jira rb itype role ms_triage".split(), 1)}
 T = {k: f"11111111-0000-4000-8000-{n:012d}" for n, k in enumerate("ua ub uc itype act_slack".split(), 1)}
 
 
@@ -31,6 +31,14 @@ SOURCE = {
     "priorities": [{"slug": "P1", "default": True}],
     "incident_roles": [{"id": S["role"], "name": "Commander", "summary": "runs it"}],
     "incident_types": [{"id": S["itype"], "name": "Outage"}],
+    "lifecycle_phases": [
+        {"id": "src-ph-started", "name": "Started", "type": "started", "position": 0, "milestones": [
+            {"id": S["ms_triage"], "name": "Triage", "slug": "triage", "description": "", "position": 0,
+             "auto_assign_timestamp_on_create": "always_set_on_create"},
+            {"id": "src-ms-started", "name": "Started", "slug": "started", "position": 1,
+             "auto_assign_timestamp_on_create": "always_set_on_create"}]},
+        {"id": "src-ph-review", "name": "Review", "type": "review_custom", "position": 1, "milestones": [
+            {"id": "src-ms-review", "name": "Reviewed", "slug": "reviewed", "position": 0}]}],
     "environments": [{"id": S["env"], "name": "prod"}],
     "functionalities": [{"id": S["func"], "name": "Pay", "owner": {"id": S["pay"]}, "teams": []}],
     "services": [{"id": S["svc"], "name": "checkout", "owner": {"id": S["pay"]}, "teams": [{"id": S["pay"]}],
@@ -91,6 +99,10 @@ TARGET = {
     "users": [user(T["ua"], "a@x.io"), user(T["ub"], "b@x.io"), user(T["uc"], "c@x.io")],
     "severities": [{"slug": "SEV1"}], "priorities": [], "incident_roles": [],
     "incident_types": [{"id": T["itype"], "name": "outage"}],
+    "lifecycle_phases": [
+        {"id": "tgt-ph-started", "name": "Started", "type": "started", "position": 0, "milestones": [
+            {"id": "tgt-ms-started", "name": "Started", "slug": "started", "position": 0,
+             "auto_assign_timestamp_on_create": "never_set_on_create"}]}],
     "environments": [], "functionalities": [], "services": [], "webhook_targets": [],
     "runbook_actions": [{"id": T["act_slack"], "slug": "create_channel", "integration": {"slug": "slack"}}],
     "teams": [], "schedules": {}, "policies": {}, "rules": {}, "runbooks": [],
@@ -267,6 +279,26 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual([p["slug"] for p in t["priorities"]], ["P1"])
         self.assertEqual([r["name"] for r in t["incident_roles"]], ["Commander"])
         self.assertEqual(len(t["services"]), 1, "incident_settings creates no catalog entries")
+
+    def test_milestones(self):
+        self.run_tool("export", "--bundle", str(self.bundle))
+        out = self.run_tool("import", "--bundle", str(self.bundle), "--apply", "--only", "incident_settings").stdout
+        started = next(p for p in self.target()["lifecycle_phases"] if p["type"] == "started")
+        self.assertEqual([(m["slug"], m["position"]) for m in started["milestones"]], [("triage", 0), ("started", 1)],
+                         "custom milestone created in the matching phase, at its source position")
+        triage = started["milestones"][0]
+        self.assertEqual(triage["description"], "Triage", "required description falls back to the name")
+        self.assertEqual(triage["auto_assign_timestamp_on_create"], "always_set_on_create")
+        self.assertEqual(started["milestones"][1]["id"], "tgt-ms-started", "existing milestone reused, not recreated")
+        self.assertIn("created  milestone: Started / Triage", out)
+        self.assertIn("timestamp setting, which differs from the source for: Started", out)
+        self.assertIn("phase 'Review' (review_custom) is not in the target", out)
+        ids = json.loads((self.bundle / "state.json").read_text())
+        self.assertEqual(ids[S["ms_triage"]], triage["id"])
+
+        again = self.run_tool("import", "--bundle", str(self.bundle), "--apply", "--only", "incident_settings").stdout
+        self.assertNotIn("created  milestone", again)
+        self.assertEqual(len(next(p for p in self.target()["lifecycle_phases"] if p["type"] == "started")["milestones"]), 2)
 
     def test_override_days_limits_export(self):
         self.run_tool("export", "--bundle", str(self.bundle), "--override-days", "35")

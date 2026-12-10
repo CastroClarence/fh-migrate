@@ -104,6 +104,7 @@ def export(src: Fh, bundle: Path, days: int = OVERRIDE_DAYS) -> None:
     save("priorities", src.list_all("incident-settings", "list_priorities"))
     save("incident_roles", src.list_all("incident-settings", "list_incident_roles"))
     save("incident_types", src.list_all("incident-settings", "list_incident_types"))
+    save("lifecycle_phases", src.api("incident-settings", "list_lifecycle_phases").get("data") or [])
     save("environments", src.list_all("catalog-entries", "list_environments"))
     save("functionalities", src.list_all("catalog-entries", "list_functionalities"))
     save("services", src.list_all("catalog-entries", "list_services"))
@@ -278,6 +279,36 @@ class Importer:
             ("incident role", "incident_roles", "list_incident_roles", "create_incident_role", "name",
              ["name", "summary", "description"]),
         ])
+        self.milestones()
+
+    def milestones(self):
+        """Lifecycle milestones. Phases are built in and can't be created, so they're matched by
+        type; milestones are matched by slug and created in the matching phase."""
+        if not (self.bundle / "lifecycle_phases.json").exists():
+            self.warn("milestones: this bundle has no lifecycle_phases.json; export again to include them")
+            return
+        tgt_phases = {p.get("type"): p for p in self.tgt.api("incident-settings", "list_lifecycle_phases").get("data") or []}
+        existing = {m.get("slug"): m for p in tgt_phases.values() for m in p.get("milestones") or []}
+        differs = []
+        for p in sorted(self.load("lifecycle_phases"), key=lambda x: x.get("position") or 0):
+            tp = tgt_phases.get(p.get("type"))
+            if not tp:
+                self.warn(f"milestones: phase '{p.get('name')}' ({p.get('type')}) is not in the target; its milestones were skipped")
+                continue
+            for m in sorted(p.get("milestones") or [], key=lambda x: x.get("position") or 0):
+                have = existing.get(m.get("slug"))
+                if have and have.get("auto_assign_timestamp_on_create") != m.get("auto_assign_timestamp_on_create"):
+                    differs.append(m.get("name"))
+                body = {"name": m["name"], "description": m.get("description") or m["name"], "slug": m.get("slug"),
+                        "phase_id": tp["id"], "position": m.get("position"),
+                        "auto_assign_timestamp_on_create": m.get("auto_assign_timestamp_on_create")}
+                body = {k: v for k, v in body.items() if v not in (None, "")}
+                self.create("milestone", f"{p.get('name')} / {m['name']}", m["id"],
+                            have.get("id") if have else None,
+                            ("incident-settings", "create_lifecycle_milestone"), data=body)
+        if differs:
+            self.warn(f"milestones that already exist keep the target's timestamp setting, which differs from the "
+                      f"source for: {', '.join(differs)}")
 
     # ---- catalog
     def catalog(self):
