@@ -345,8 +345,11 @@ and compared:
 The seven behaviors in the previous section were found during these runs. Not yet tested live:
 orgs with thousands of objects, non-US regions, `--invite-missing`, `--keep-slack`, and the
 skipping of integration-managed catalog entries (only a dry run on the live source data). The live
-runs above used the earlier default, which created those entries as plain copies. Milestone creation has
-only been checked by a dry run against live data: the create request follows the spec.
+runs above used the earlier default, which created those entries as plain copies.
+
+Milestones were verified live with `--only incident_settings --apply`: the custom milestone was created
+in the matching phase with the same name, slug, position and timestamp setting (an empty description
+becomes the name, since the API requires one); a re-run reported it as existing.
 
 ## Using it from an AI agent
 
