@@ -309,6 +309,63 @@ class MigrationTest(unittest.TestCase):
         rot = t["schedules"][sre["id"]][0]["rotations"][0]
         self.assertEqual(len(rot["overrides"]), 1, "the override 100 days out is outside a 35-day export")
 
+    def test_undo_removes_only_what_imports_created(self):
+        before = self.target()
+        self.run_tool("export", "--bundle", str(self.bundle))
+        self.run_tool("import", "--bundle", str(self.bundle), "--apply")
+        created = json.loads((self.bundle / "created.json").read_text())
+        self.assertEqual(created["target"]["organization_id"], "org-tgt")
+        self.assertTrue(created["objects"])
+        self.assertNotIn("SEV1", [o["label"] for o in created["objects"]], "reused objects aren't recorded")
+
+        dry = self.run_tool("undo", "--bundle", str(self.bundle)).stdout
+        self.assertIn("DRY RUN (nothing deleted)", dry)
+        self.assertIn("delete   team: SRE (teams are archived, not deleted)", dry)
+        self.assertNotEqual(self.target()["teams"], before["teams"], "a dry run deletes nothing")
+
+        out = self.run_tool("undo", "--bundle", str(self.bundle), "--apply").stdout
+        self.assertIn(f"UNDONE: {len(created['objects'])} deleted, 0 already gone, 0 failed.", out)
+        after = self.target()
+        for coll in ("teams", "services", "functionalities", "environments", "severities", "priorities",
+                     "incident_roles", "webhook_targets", "runbooks", "lifecycle_phases"):
+            self.assertEqual(after[coll], before[coll], f"{coll} back to how they were")
+        for coll in ("schedules", "policies", "rules"):
+            self.assertEqual([x for v in after[coll].values() for x in v], [], f"no {coll} left")
+        self.assertEqual(json.loads((self.bundle / "created.json").read_text())["objects"], [])
+        left = set(json.loads((self.bundle / "state.json").read_text()).values())
+        self.assertFalse(left & {o["id"] for o in created["objects"]}, "deleted IDs are forgotten")
+
+        again = self.run_tool("import", "--bundle", str(self.bundle), "--apply").stdout
+        self.assertIn("created  team: SRE", again, "a fresh import works straight after undo")
+
+    def test_undo_refuses_other_org(self):
+        self.run_tool("export", "--bundle", str(self.bundle))
+        self.run_tool("import", "--bundle", str(self.bundle), "--apply")
+        p = self.run_tool("undo", "--bundle", str(self.bundle), "--apply", ok=False, FH_TARGET_TOKEN="src")
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("refusing", p.stderr)
+        self.assertTrue(self.target()["teams"], "nothing deleted")
+
+    def test_json_output(self):
+        p = self.run_tool("export", "--bundle", str(self.bundle), "--json")
+        exp = json.loads(p.stdout)
+        self.assertEqual((exp["ok"], exp["command"], exp["counts"]["teams"]), (True, "export", 2))
+        p = self.run_tool("import", "--bundle", str(self.bundle), "--json")
+        res = json.loads(p.stdout)
+        self.assertEqual((res["ok"], res["mode"], res["source"]["organization"], res["target"]["organization"]),
+                         (True, "dry_run", "Acme Old", "Acme New"))
+        self.assertGreater(res["counts"]["create"], 0)
+        self.assertIn({"action": "create", "kind": "team", "label": "SRE"}, res["actions"])
+        self.assertTrue(any("not in the target org" in w for w in res["warnings"]))
+        self.assertIn("Users (matched by email)", p.stderr, "progress goes to stderr")
+        p = self.run_tool("import", "--bundle", str(self.bundle), "--json", ok=False, FH_TARGET_TOKEN="src")
+        self.assertEqual(p.returncode, 1)
+        err = json.loads(p.stdout)
+        self.assertFalse(err["ok"])
+        self.assertIn("same organization", err["error"])
+        p = self.run_tool("undo", "--bundle", str(self.bundle), "--json", ok=False)
+        self.assertFalse(json.loads(p.stdout)["ok"], "no created.json yet")
+
     def test_refuses_same_org(self):
         self.run_tool("export", "--bundle", str(self.bundle))
         p = self.run_tool("import", "--bundle", str(self.bundle), ok=False, FH_TARGET_TOKEN="src")

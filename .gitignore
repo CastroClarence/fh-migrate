@@ -2,6 +2,7 @@
 live/
 *bundle*/
 state.json
+created.json
 report.md
 report-dry-run.md
 plan/

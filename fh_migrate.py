@@ -4,6 +4,8 @@
     fh_migrate.py export --bundle DIR             read the source org into DIR
     fh_migrate.py import --bundle DIR             dry run: show what would change in the target
     fh_migrate.py import --bundle DIR --apply     write to the target org
+    fh_migrate.py undo --bundle DIR [--apply]     delete what imports into this bundle created
+    Add --json to any command for one machine-readable summary on stdout.
 
 Credentials come from the environment, never the command line:
     FH_SOURCE_TOKEN / FH_TARGET_TOKEN   API tokens (bot tokens recommended)
@@ -85,15 +87,18 @@ class Fh:
 
 # --------------------------------------------------------------------------- export
 
-def export(src: Fh, bundle: Path, days: int = OVERRIDE_DAYS) -> None:
+def export(src: Fh, bundle: Path, days: int = OVERRIDE_DAYS) -> dict:
     bundle.mkdir(parents=True, exist_ok=True)
     now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
     window = dict(shift_time_window_start=now.isoformat(),
                   shift_time_window_end=(now + dt.timedelta(days=days)).isoformat())
 
+    counts: dict[str, int] = {}
+
     def save(name, obj):
         (bundle / f"{name}.json").write_text(json.dumps(obj, indent=2, sort_keys=True))
         n = len(obj) if isinstance(obj, (list, dict)) else 1
+        counts[name] = n
         print(f"  {name}: {n}")
 
     print(f"Exporting from {src.label} …")
@@ -129,19 +134,27 @@ def export(src: Fh, bundle: Path, days: int = OVERRIDE_DAYS) -> None:
     save("runbooks", [src.api("runbooks", "get_runbook", r["id"])
                       for r in src.list_all("runbooks", "list_runbooks")])
     print(f"Bundle written to {bundle}")
+    return {"ok": True, "command": "export", "source": who, "bundle": str(bundle), "override_days": days,
+            "counts": counts}
 
 
 # --------------------------------------------------------------------------- import
 
 class Importer:
     def __init__(self, tgt: Fh, bundle: Path, apply: bool, only: set[str],
-                 invite_missing: bool, keep_slack: bool, copy_overrides: bool, skip_external: bool = True):
+                 invite_missing: bool, keep_slack: bool, copy_overrides: bool, skip_external: bool = True,
+                 tgt_org: dict | None = None):
         self.tgt, self.bundle, self.apply = tgt, bundle, apply
+        self.tgt_org = tgt_org or {}
         self.skip_external = skip_external
         self.only, self.invite_missing = only, invite_missing
         self.keep_slack, self.copy_overrides = keep_slack, copy_overrides
         self.state_path = bundle / "state.json"
         self.ids: dict[str, str] = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
+        # every object an --apply created, in order, so `undo` can delete exactly those
+        self.created_path = bundle / "created.json"
+        self.created: list[dict] = (json.loads(self.created_path.read_text()).get("objects", [])
+                                    if self.created_path.exists() else [])
         self.log: list[tuple[str, str, str]] = []   # (action, kind, detail)
         self.warnings: list[str] = []
         self.missing_users: dict[str, str] = {}
@@ -154,6 +167,9 @@ class Importer:
     def save_state(self):
         if self.apply:
             self.state_path.write_text(json.dumps(self.ids, indent=2, sort_keys=True))
+            self.created_path.write_text(json.dumps(
+                {"target": {k: self.tgt_org.get(k) for k in ("organization", "organization_id")},
+                 "objects": self.created}, indent=2))
 
     def warn(self, msg):
         self.warnings.append(msg)
@@ -208,6 +224,8 @@ class Importer:
         if not tid:
             raise FhError(f"create {kind} {label}: no id in response")
         self.ids[src_id] = tid
+        self.created.append({"kind": kind, "id": tid, "parent": list(args), "label": label, "source_id": src_id,
+                             "at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
         self.save_state()
         self.record("created", kind, label)
         return tid
@@ -717,6 +735,81 @@ class Importer:
         path = self.bundle / ("report.md" if self.apply else "report-dry-run.md")
         path.write_text("\n".join(lines) + "\n")
         print(f"\n{mode}: {len(self.log)} actions, {len(set(self.warnings))} warnings. Report: {path}")
+        self.summary = {
+            "ok": True, "command": "import", "mode": "applied" if self.apply else "dry_run",
+            "target": {k: self.tgt_org.get(k) for k in ("organization", "organization_id")},
+            "counts": {a: sum(1 for x in self.log if x[0] == a) for a in dict.fromkeys(x[0] for x in self.log)},
+            "by_kind": counts,
+            "actions": [{"action": a, "kind": k, "label": d} for a, k, d in self.log],
+            "warnings": list(dict.fromkeys(self.warnings)),
+            "report": str(path), "state": str(self.state_path) if self.apply else None,
+        }
+
+
+# --------------------------------------------------------------------------- undo
+
+# kind -> (fhcli area, delete op). Objects under a team take the team ID first.
+DELETE_OPS = {
+    "severity": ("incident-settings", "delete_severity"), "priority": ("incident-settings", "delete_priority"),
+    "incident role": ("incident-settings", "delete_incident_role"),
+    "milestone": ("incident-settings", "delete_lifecycle_milestone"),
+    "environment": ("catalog-entries", "delete_environment"),
+    "functionality": ("catalog-entries", "delete_functionality"), "service": ("catalog-entries", "delete_service"),
+    "team": ("teams", "delete_team"), "webhook target": ("signals", "delete_signals_webhook_target"),
+    "schedule": ("signals", "delete_team_on_call_schedule"),
+    "escalation policy": ("signals", "delete_team_escalation_policy"),
+    "signal rule": ("signals", "delete_team_signal_rule"), "runbook": ("runbooks", "delete_runbook"),
+}
+
+
+def undo(tgt: Fh, bundle: Path, apply: bool) -> dict:
+    """Delete the objects that imports into this bundle created (created.json), newest first.
+    Objects the import found already in the target ("exists") are never touched."""
+    path = bundle / "created.json"
+    if not path.exists():
+        raise SystemExit(f"{path} not found: nothing recorded to undo. (Imports made before created.json "
+                         f"existed can't be undone with this command.)")
+    rec = json.loads(path.read_text())
+    objects, org = rec.get("objects", []), rec.get("target", {})
+    who = tgt.whoami()
+    print(f"Target: {who.get('organization')} ({who.get('organization_id')})")
+    if org.get("organization_id") and org["organization_id"] != who.get("organization_id"):
+        raise SystemExit(f"These objects were created in {org.get('organization')} ({org['organization_id']}), "
+                         f"but FH_TARGET_TOKEN is for {who.get('organization')}; refusing.")
+    print(f"{'Deleting' if apply else 'Would delete'} {len(objects)} object(s), newest first")
+    done, gone, failed = [], [], []
+    for o in reversed(objects):
+        area, op = DELETE_OPS[o["kind"]]
+        note = " (teams are archived, not deleted)" if o["kind"] == "team" else ""
+        if not apply:
+            print(f"  delete   {o['kind']}: {o['label']}{note}")
+            continue
+        for attempt in (1, 2):
+            try:
+                tgt.run("api", area, op.replace("_", "-"), *o.get("parent", []), o["id"], "--yes")
+                done.append(o); print(f"  deleted  {o['kind']}: {o['label']}{note}"); break
+            except FhError as e:
+                if "404" in str(e) or "not found" in str(e).lower():
+                    gone.append(o); print(f"  gone     {o['kind']}: {o['label']} (already deleted)"); break
+                if attempt == 2:
+                    failed.append({**o, "error": str(e)[-300:]}); print(f"  FAILED   {o['kind']}: {o['label']}: {str(e)[-200:]}")
+    if apply:
+        removed = {o["id"] for o in done + gone}
+        left = [o for o in objects if o["id"] not in removed]
+        path.write_text(json.dumps({"target": org, "objects": left}, indent=2))
+        state = bundle / "state.json"
+        if state.exists():   # forget the deleted IDs so the next import creates them again
+            ids = {k: v for k, v in json.loads(state.read_text()).items() if v not in removed}
+            state.write_text(json.dumps(ids, indent=2, sort_keys=True))
+        print(f"\nUNDONE: {len(done)} deleted, {len(gone)} already gone, {len(failed)} failed.")
+    else:
+        print(f"\nDRY RUN (nothing deleted). Re-run with --apply to delete these {len(objects)} object(s).")
+    return {"ok": not failed, "command": "undo", "mode": "applied" if apply else "dry_run",
+            "target": {k: who.get(k) for k in ("organization", "organization_id")},
+            "planned": [{"kind": o["kind"], "label": o["label"]} for o in reversed(objects)] if not apply else [],
+            "deleted": [{"kind": o["kind"], "label": o["label"]} for o in done],
+            "already_gone": [{"kind": o["kind"], "label": o["label"]} for o in gone],
+            "failed": [{"kind": o["kind"], "label": o["label"], "error": o["error"]} for o in failed]}
 
 
 # --------------------------------------------------------------------------- cli
@@ -747,16 +840,46 @@ def main(argv=None):
                         "as plain copies without the integration link. By default they are skipped, or "
                         "reused if an entry with the same name already exists in the target")
     i.add_argument("--allow-same-org", action="store_true", help="allow source and target to be one org (testing)")
+    u = sub.add_parser("undo", help="delete what imports into this bundle created (dry run unless --apply)")
+    u.add_argument("--bundle", required=True, type=Path)
+    u.add_argument("--apply", action="store_true", help="actually delete from the target org")
+    for p in (e, i, u):
+        p.add_argument("--json", action="store_true",
+                       help="print one JSON summary on stdout; progress goes to stderr")
     a = ap.parse_args(argv)
+    if a.json:
+        return _run_json(a)
+    result = _run(a)
+    if result.get("ok") is False:
+        sys.exit(1)
 
+
+def _run_json(a) -> None:
+    """Run with progress on stderr and exactly one JSON object on stdout, also on failure."""
+    real_stdout, sys.stdout = sys.stdout, sys.stderr
+    try:
+        result = _run(a)
+    except SystemExit as ex:
+        if ex.code in (None, 0):
+            raise
+        result = {"ok": False, "command": a.cmd, "error": str(ex.code)}
+    finally:
+        sys.stdout = real_stdout
+    print(json.dumps(result, indent=2))
+    if not result.get("ok"):
+        sys.exit(1)
+
+
+def _run(a) -> dict:
     binary = os.environ.get("FHCLI") or shutil.which("fhcli") or str(Path.home() / ".local/bin/fhcli")
     if not Path(binary).exists():
         sys.exit("fhcli not found; install it or set FHCLI to its path.")
 
     try:
         if a.cmd == "export":
-            export(connect("SOURCE", binary), a.bundle, a.override_days)
-            return
+            return export(connect("SOURCE", binary), a.bundle, a.override_days)
+        if a.cmd == "undo":
+            return undo(connect("TARGET", binary), a.bundle, a.apply)
         only = {s.strip() for s in a.only.split(",") if s.strip()}
         if only - set(SECTIONS):
             sys.exit(f"unknown --only section(s): {', '.join(only - set(SECTIONS))}")
@@ -768,8 +891,10 @@ def main(argv=None):
         if src_org.get("organization_id") and src_org.get("organization_id") == tgt_org.get("organization_id") \
                 and not a.allow_same_org:
             sys.exit("Source and target are the same organization; refusing (use --allow-same-org to override).")
-        Importer(tgt, a.bundle, a.apply, only, a.invite_missing, a.keep_slack, not a.no_overrides,
-                 skip_external=not a.include_externally_managed).run()
+        imp = Importer(tgt, a.bundle, a.apply, only, a.invite_missing, a.keep_slack, not a.no_overrides,
+                       skip_external=not a.include_externally_managed, tgt_org=tgt_org)
+        imp.run()
+        return {**imp.summary, "source": {k: src_org.get(k) for k in ("organization", "organization_id")}}
     except FhError as err:
         sys.exit(f"fhcli error: {err}")
 

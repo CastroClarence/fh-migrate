@@ -34,7 +34,9 @@ if argv[:1] != ["api"]:
 area, op, rest = argv[1], argv[2].replace("-", "_"), argv[3:]
 pos, flags, i = [], {}, 0
 while i < len(rest):
-    if rest[i].startswith("--"):
+    if rest[i] == "--yes":
+        i += 1
+    elif rest[i].startswith("--"):
         flags[rest[i][2:].replace("-", "_")] = rest[i + 1]; i += 2
     else:
         pos.append(rest[i]); i += 1
@@ -89,6 +91,32 @@ if op == "get_runbook":
     out(r) if r else fail("404 runbook"); sys.exit()
 
 # ---- writes
+def drop(items, key, value):
+    for n, x in enumerate(items):
+        if x.get(key) == value:
+            del items[n]; save(); out({}); sys.exit()
+    fail(f"404 {op} {value} not found")
+
+if op in ("delete_severity", "delete_priority"):
+    drop(db["severities" if op == "delete_severity" else "priorities"], "slug", pos[0])
+org_deletes = {"delete_incident_role": "incident_roles", "delete_environment": "environments",
+               "delete_functionality": "functionalities", "delete_service": "services",
+               "delete_team": "teams", "delete_signals_webhook_target": "webhook_targets", "delete_runbook": "runbooks"}
+if op in org_deletes:
+    drop(db[org_deletes[op]], "id", pos[0])
+team_deletes = {"delete_team_on_call_schedule": "schedules", "delete_team_escalation_policy": "policies",
+                "delete_team_signal_rule": "rules"}
+if op in team_deletes:
+    drop(db[team_deletes[op]].get(pos[0], []), "id", pos[1])
+if op == "delete_lifecycle_milestone":
+    for ph in db.get("lifecycle_phases", []):
+        if any(m["id"] == pos[0] for m in ph["milestones"]):
+            ph["milestones"] = [m for m in ph["milestones"] if m["id"] != pos[0]]
+            for n, m in enumerate(ph["milestones"]):   # like the live API: positions close up
+                m["position"] = n
+            save(); out({}); sys.exit()
+    fail("404 milestone not found")
+
 if body is None:
     fail(f"mock: unsupported op {op}")
 if op in ("create_severity", "create_priority"):

@@ -66,8 +66,29 @@ for each create. Read the report's "Needs attention" section.
 python3 fh_migrate.py import --bundle ./acme-bundle --apply
 ```
 
-It produces `report.md` and `state.json`. If it fails partway, fix the cause and run the same
-command again: everything already created is recognized and skipped.
+It produces `report.md`, `state.json` and `created.json`. If it fails partway, fix the cause and run
+the same command again: everything already created is recognized and skipped.
+
+**4. Undo, if needed.**
+
+```bash
+python3 fh_migrate.py undo --bundle ./acme-bundle            # dry run: lists what would be deleted
+python3 fh_migrate.py undo --bundle ./acme-bundle --apply    # deletes it
+```
+
+Deletes only the objects that imports into this bundle **created**, newest first, as recorded in
+`created.json`. Objects the import found already in the target (`exists`) are never touched. It
+refuses if `FH_TARGET_TOKEN` belongs to a different org than the one the objects were created in.
+Teams are archived, not deleted (that's how the API works). Overrides go with their schedule, and
+policy hand-offs with their policy. Afterwards the deleted IDs are removed from `state.json` and
+`created.json`, so a new import creates everything again. Imports made before `created.json`
+existed can't be undone this way.
+
+### Flags (all commands)
+
+| Flag | Effect |
+|---|---|
+| `--json` | Print one JSON object on stdout and send progress to stderr. Import: `ok`, `mode`, `source`, `target`, `counts`, `by_kind`, `actions`, `warnings`, `report`. Undo: `planned`, `deleted`, `already_gone`, `failed`. Export: `counts` per file. On failure: `{"ok": false, "error": …}` and exit code 1. |
 
 ### Flags (`export`)
 
@@ -95,6 +116,7 @@ command again: everything already created is recognized and skipped.
 | `users.json`, `teams.json`, `schedules.json`, `escalation_policies.json`, `signal_rules.json`, `runbooks.json`, … | Raw API responses from the source org. Per-team resources are keyed by source team ID. |
 | `runbook_actions.json` | The source org's available runbook actions, used to match runbook steps |
 | `state.json` | Source ID → target ID map. Written during `--apply`. |
+| `created.json` | The target org and every object an `--apply` created (kind, ID, parent team, label), in order. `undo` uses it. |
 | `report.md` / `report-dry-run.md` | Every action, plus a "Needs attention" list |
 | `plan/` | Request bodies from the last dry run |
 
@@ -198,16 +220,18 @@ for a customer.
 
 - Import is a **dry run unless `--apply`** is given. Export never writes.
 - The tool **refuses** to run when source and target are the same org (by organization ID).
-- It **never updates or deletes** an existing object. The only update call it makes is to set the
-  hand-off on a policy it created in the same run. It contains no delete calls.
+- Import **never updates or deletes** an existing object. The only update call it makes is to set
+  the hand-off on a policy it created in the same run.
+- `undo` deletes only objects listed in `created.json`, is a dry run unless `--apply`, and refuses
+  to run against a different org than the one they were created in.
 - It never sends source IDs for structured references. Unmapped ones are dropped and reported.
 
 **What doesn't**
 
 - `--apply` is **all-or-nothing approval**. It doesn't stop to confirm anything, including
   [adding objects into an existing team](#name-matching).
-- There's **no rollback.** Undoing a run means deleting objects by hand. `report.md` and
-  `state.json` list everything that was created.
+- **Undo is not a full rollback.** It deletes what was created, but teams stay archived, and
+  anything a person changed in the target after the import is deleted along with it.
 - **Secrets are copied.** Runbook step settings can contain secrets, such as the `hmac_secret`
   of a "Send a webhook" step. They're written to the bundle on disk **and** created in the target.
 
@@ -320,6 +344,8 @@ capped at 2 items to exercise pagination, and responses use the live shapes from
   rule's expression pointing at it; with `--include-externally-managed`, the missing one is
   created as a plain copy
 - milestones are created in the matching phase at their source position, existing ones are reused, and a re-run creates nothing
+- `undo` deletes only what imports created, back to the target's starting state; dry run first; refuses another org
+- `--json` prints one parseable summary for export, import and undo, including on failure
 - `incident_settings` is separate from `catalog`: either can run without touching the other's objects
 - `--override-days` limits which overrides are exported (the mock filters overrides by window, like the API)
 - `--only teams` keeps a member's default incident role by name match, warns about a role missing
@@ -351,19 +377,25 @@ Milestones were verified live with `--only incident_settings --apply`: the custo
 in the matching phase with the same name, slug, position and timestamp setting (an empty description
 becomes the name, since the API requires one); a re-run reported it as existing.
 
+`undo` and `--json` were verified live on that milestone (created, then undone; the phase was back
+to its original order). The delete calls `undo` uses for teams, schedules, policies, signal rules,
+runbooks, services and functionalities are the ones used to clean the sandbox by hand after each
+live run. Deleting severities, priorities, incident roles, environments and webhook targets is
+tested only against the mock.
+
 ## Using it from an AI agent
 
 The tool works under an agent such as Claude Code: it's non-interactive, dry runs are safe to
-repeat, it exits non-zero with an `fhcli error: …` message on failure, and the reports are plain
-Markdown. Rules for agent use:
+repeat, it exits non-zero on failure, re-running resumes, and `--json` gives one machine-readable
+summary per command (progress goes to stderr). Rules for agent use:
 
 - **Tokens never go into the conversation.** Load them from a file only you can read, or from a
   secrets manager.
 - **A person approves `--apply`.** The agent runs the dry run, summarizes "Needs attention" and
   the plan, and waits for a go-ahead. Apply has no confirmation of its own.
-- **Deleting target objects** (for example to re-copy a changed object) needs a separate,
-  explicit approval for each object.
-- Output is human-readable text, so agents parse `report*.md` and `state.json` rather than stdout.
+- **A person approves `undo --apply`** after seeing the `undo` dry run. Deleting anything else
+  in the target needs a separate, explicit approval for each object.
+- Parse `--json` output rather than the human-readable text.
 
 ## Roadmap
 
@@ -374,14 +406,13 @@ These are known gaps, roughly in priority order:
 2. **Match by stored ID first**, using `state.json` before falling back to names, so renames don't
    duplicate. Also flag name matches whose content differs.
 3. **`--update-existing`** to patch existing objects instead of skipping them.
-4. **`--json`** machine-readable summary on stdout.
-5. **More resources:** incident types, custom fields, the severity matrix, templates,
+4. **More resources:** incident types, custom fields, the severity matrix, templates,
    notification policies, call routes.
-6. **A Claude Code skill** that packages the export → dry run → review → apply → verify workflow.
-7. **Speed:** parallel reads during export.
+5. **A Claude Code skill** that packages the export → dry run → review → apply → verify workflow.
+6. **Speed:** parallel reads during export.
 
 ## Repository hygiene
 
-- The `.gitignore` excludes bundles, `state.json`, reports, `plan/`, `*.env` and `__pycache__/`.
+- The `.gitignore` excludes bundles, `state.json`, `created.json`, reports, `plan/`, `*.env` and `__pycache__/`.
   **Never commit a bundle**, even from a sandbox: it holds real emails and can hold secrets.
 - Don't add a copy of fhcli to the repo. Use the upstream releases.
