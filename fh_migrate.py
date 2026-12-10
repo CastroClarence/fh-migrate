@@ -158,6 +158,7 @@ class Importer:
         self.log: list[tuple[str, str, str]] = []   # (action, kind, detail)
         self.warnings: list[str] = []
         self.missing_users: dict[str, str] = {}
+        self.missing_refs: dict[str, list[str]] = {}   # source user ID -> where they were needed
         self.dry_seq = 0
 
     # ---- helpers
@@ -195,7 +196,12 @@ class Importer:
                 tid = self.ids.get(mo.group(0).lower()) or self.ids.get(mo.group(0))
                 if tid:
                     return tid
-                self.warn(f"{where}: unmapped ID {mo.group(0)} left as-is")
+                uid = mo.group(0).lower()
+                if uid in self.missing_users:
+                    self.missing_refs.setdefault(uid, []).append(where)
+                    self.warn(f"{where}: refers to user {self.missing_users[uid]}, who is not in the target; ID left as-is")
+                else:
+                    self.warn(f"{where}: unmapped ID {mo.group(0)} left as-is")
                 return mo.group(0)
             return UUID_RE.sub(sub, value)
         if isinstance(value, list):
@@ -261,7 +267,9 @@ class Importer:
         if not src_id:
             return None
         tid = self.m(src_id)
-        if not tid and src_id not in self.missing_users:
+        if not tid and src_id in self.missing_users:
+            self.missing_refs.setdefault(src_id, []).append(where)
+        elif not tid:
             self.warn(f"{where}: unknown user {src_id}")
         return tid
 
@@ -399,7 +407,7 @@ class Importer:
         print("Teams")
         existing = {t["name"].lower(): t["id"] for t in self.tlist("teams", "list_teams")}
         for t in self.load("teams"):
-            members, invites = [], []
+            members = []
             for ms in t.get("memberships") or []:
                 uid = (ms.get("user") or {}).get("id")
                 if not uid:
@@ -415,11 +423,9 @@ class Importer:
                         self.warn(f"team {t['name']}: default incident role '{rname}' is not in the target; "
                                   f"member added without it (run the incident_settings section, or create the role)")
                     members.append(entry)
-                elif self.invite_missing and self.missing_users.get(uid):
-                    invites.append(self.missing_users[uid])
+            # invite_emails is never sent: in live tests POST /v1/teams with it returned 404 for a user
+            # not in the org and 400 for one already invited. Missing users are listed instead.
             body = {"name": t["name"], "description": t.get("description") or "", "memberships": members}
-            if invites:
-                body["invite_emails"] = invites
             slack = (t.get("slack_channel") or {})
             if slack:
                 if self.keep_slack and slack.get("slack_channel_id"):
@@ -555,7 +561,10 @@ class Importer:
             parts = UUID_RE.findall(src_id)
             if parts and all(self.m(p) for p in parts):
                 tid = UUID_RE.sub(lambda mo: self.m(mo.group(0)), src_id)
-        if not tid:
+        if not tid and tgt_type == "User" and src_id in self.missing_users:
+            self.missing_refs.setdefault(src_id, []).append(where)
+            self.warn(f"{where}: user {self.missing_users[src_id]} is not in the target; target dropped")
+        elif not tid:
             self.warn(f"{where}: {tgt_type} target {src_id} has no match in the target; dropped")
         return tid
 
@@ -731,10 +740,24 @@ class Importer:
             counts[f"{a} {k}"] = counts.get(f"{a} {k}", 0) + 1
         lines += [f"- {k}: {v}" for k, v in sorted(counts.items())] or ["- none"]
         lines += ["", "## Needs attention", ""] + ([f"- {w}" for w in dict.fromkeys(self.warnings)] or ["- nothing"])
+        missing = [{"email": e, "used_in": list(dict.fromkeys(self.missing_refs.get(uid, [])))}
+                   for uid, e in sorted(self.missing_users.items(), key=lambda x: x[1])]
+        if self.invite_missing and missing:
+            lines += ["", "## Users to invite", "",
+                      "These users are referenced by the source but aren't in the target. Invite them in the "
+                      "target org, and once they're members, run the same import again: it adds them to "
+                      "their teams, rotations and policies and creates nothing else twice.", ""]
+            lines += [f"- {m['email']}: " + (", ".join(m["used_in"]) or "not referenced by migrated objects")
+                      for m in missing]
+            invite_file = self.bundle / "users-to-invite.txt"
+            invite_file.write_text("".join(m["email"] + "\n" for m in missing))
         lines += ["", "## Detail", ""] + [f"- {a} {k}: {d}" for a, k, d in self.log]
         path = self.bundle / ("report.md" if self.apply else "report-dry-run.md")
         path.write_text("\n".join(lines) + "\n")
         print(f"\n{mode}: {len(self.log)} actions, {len(set(self.warnings))} warnings. Report: {path}")
+        if self.invite_missing and missing:
+            print(f"{len(missing)} user(s) to invite in the target: {self.bundle / 'users-to-invite.txt'}. "
+                  f"Invite them, then run the same import again.")
         self.summary = {
             "ok": True, "command": "import", "mode": "applied" if self.apply else "dry_run",
             "target": {k: self.tgt_org.get(k) for k in ("organization", "organization_id")},
@@ -742,6 +765,7 @@ class Importer:
             "by_kind": counts,
             "actions": [{"action": a, "kind": k, "label": d} for a, k, d in self.log],
             "warnings": list(dict.fromkeys(self.warnings)),
+            "missing_users": missing,
             "report": str(path), "state": str(self.state_path) if self.apply else None,
         }
 
@@ -832,7 +856,10 @@ def main(argv=None):
     i.add_argument("--bundle", required=True, type=Path)
     i.add_argument("--apply", action="store_true", help="actually write to the target org")
     i.add_argument("--only", default="", help=f"comma-separated sections: {','.join(SECTIONS)}")
-    i.add_argument("--invite-missing", action="store_true", help="invite source users missing in the target via their teams")
+    i.add_argument("--list-missing-users", "--invite-missing", dest="invite_missing", action="store_true",
+                   help="write users-to-invite.txt and a 'Users to invite' report section listing source users "
+                        "missing in the target and where they're used. Nothing is sent: invite them in the "
+                        "target, then re-run. (--invite-missing is the old name.)")
     i.add_argument("--keep-slack", action="store_true", help="link the same Slack channel IDs (same Slack workspace only)")
     i.add_argument("--no-overrides", action="store_true", help="do not copy upcoming schedule overrides")
     i.add_argument("--include-externally-managed", action="store_true",
@@ -847,6 +874,9 @@ def main(argv=None):
         p.add_argument("--json", action="store_true",
                        help="print one JSON summary on stdout; progress goes to stderr")
     a = ap.parse_args(argv)
+    if a.cmd == "import" and "--invite-missing" in (argv if argv is not None else sys.argv[1:]):
+        print("Note: --invite-missing no longer sends invitations (the API rejected them in testing); "
+              "it now lists the users to invite. It's the same as --list-missing-users.", file=sys.stderr)
     if a.json:
         return _run_json(a)
     result = _run(a)

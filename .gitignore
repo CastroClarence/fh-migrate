@@ -3,6 +3,7 @@ live/
 *bundle*/
 state.json
 created.json
+users-to-invite.txt
 report.md
 report-dry-run.md
 plan/

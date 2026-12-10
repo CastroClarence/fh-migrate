@@ -102,7 +102,7 @@ existed can't be undone this way.
 |---|---|
 | `--apply` | Write to the target. Without it, the run is a dry run. |
 | `--only a,b` | Run only these sections: `incident_settings`, `catalog`, `teams`, `webhook_targets`, `schedules`, `escalation_policies`, `signal_rules`, `runbooks`. User, incident-role and incident-type matching always run, so `--only teams` keeps members' default incident roles when the target has a role with the same name. Sections that others depend on (for example teams, before schedules) must already be in `state.json` or the target. |
-| `--invite-missing` | When **creating** a team, invite its source members who aren't in the target (`invite_emails`). They join the team when they accept. Rotations and policies created in the same run still leave them out, so run the import again after they accept. This does nothing for teams that already exist. |
+| `--list-missing-users` | Write `users-to-invite.txt` (one email per line) and a "Users to invite" report section listing every source user missing in the target and where they're used (teams, rotations, policy steps, runbook settings). **Nothing is sent.** Invite them in the target org, and once they're members, run the same import again to add them everywhere. `--invite-missing` is the old name and does the same thing; it no longer sends invitations (see [API behavior that differs from the spec](#api-behavior-that-differs-from-the-spec)). `--json` always includes `missing_users`. |
 | `--keep-slack` | Link a team's Slack channel using the source's Slack channel ID. Use it only when both orgs are connected to the **same** Slack workspace. |
 | `--no-overrides` | Don't copy upcoming schedule overrides. |
 | `--include-externally-managed` | Also create services and functionalities that an integration manages, such as ServiceNow or GitHub (they have `external_resources` in the source). They're created as plain copies without the integration link. **By default they're skipped**, and an entry with the same name already in the target is reused. See [Integration-managed catalogs](#integration-managed-catalogs-servicenow-and-others). |
@@ -263,9 +263,12 @@ To bring a source change into an object that already exists, delete the target c
 
 ### Not possible through the API (manual work)
 
-- **Users** can only be invited, not created. Missing users are left out of teams, become
-  unassigned slots in rotations, and are dropped from policy steps. A step with no targets left
-  is dropped.
+- **Users** can't be created or invited through the API (see the `invite_emails` row in
+  [API behavior that differs from the spec](#api-behavior-that-differs-from-the-spec)). Missing users
+  are left out of teams, become unassigned slots in rotations, and are dropped from policy steps. A
+  step with no targets left is dropped. Workflow: run the dry run with `--list-missing-users`,
+  invite those users in the target org, and once they're members run the import (again). It's
+  create-only and idempotent, so a re-run fills in their team, rotation and policy spots.
 - **Integrations** (Slack, Microsoft Teams, Jira, PagerDuty, ServiceNow, Zoom, Freshservice, …)
   must be reconnected in the target. Runbook steps whose integration action isn't available
   there are dropped and listed.
@@ -312,6 +315,7 @@ when changing the code.
 | Behavior | Spec says | API actually does | How the code handles it |
 |---|---|---|---|
 | Runbook step settings | `config` isn't in the create/update body | Accepts and stores `config` | Sends it, then reads the runbook back to confirm |
+| `invite_emails` on team create | Invites people to the org and adds them to the team; an email with a pending invitation gets the team added to it | `POST /v1/teams` with `invite_emails` returned **404** "record not found" for a user not in the org, and **400** "already been invited" / "already associated with a member" for one who had just been invited. Tested with a bot token, in an org linked to a Freshworks account org where invited users join immediately, so the pending-invitation case couldn't be tested. | Never sends `invite_emails`; `--list-missing-users` lists who to invite by hand. |
 | Schedule read window | Shifts and overrides for the requested window | Overrides: any window length (tested to 2 years). Generated shifts stop at about 180 days, with no error. | Only overrides use the long window; shifts are used just to find who is on call now. |
 | Policy hand-off on read | — | Nested: `{"id": …, "target": {"type", "id", …}}` | Reads `target`. It writes the flat `target_type`/`target_id` form. |
 | Unassigned rotation slot | — | The member reads back as `null` | Treated as an unassigned slot |
@@ -347,6 +351,7 @@ capped at 2 items to exercise pagination, and responses use the live shapes from
 - `undo` deletes only what imports created, back to the target's starting state; dry run first; refuses another org
 - `--json` prints one parseable summary for export, import and undo, including on failure
 - `incident_settings` is separate from `catalog`: either can run without touching the other's objects
+- `--list-missing-users` (and the old `--invite-missing`) lists missing users with where they're used and never sends `invite_emails`, which the mock rejects with 404 like the live API
 - `--override-days` limits which overrides are exported (the mock filters overrides by window, like the API)
 - `--only teams` keeps a member's default incident role by name match, warns about a role missing
   from the target, and creates no roles or catalog entries
@@ -368,8 +373,8 @@ and compared:
 - **Runbooks:** all steps were stored, with settings identical value for value.
 - **Re-runs:** created nothing new.
 
-The seven behaviors in the previous section were found during these runs. Not yet tested live:
-orgs with thousands of objects, non-US regions, `--invite-missing`, `--keep-slack`, and the
+The eight behaviors in the previous section were found during these runs. Not yet tested live:
+orgs with thousands of objects, non-US regions, `--keep-slack`, and the
 skipping of integration-managed catalog entries (only a dry run on the live source data). The live
 runs above used the earlier default, which created those entries as plain copies.
 

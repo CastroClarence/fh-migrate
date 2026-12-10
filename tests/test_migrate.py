@@ -366,6 +366,20 @@ class MigrationTest(unittest.TestCase):
         p = self.run_tool("undo", "--bundle", str(self.bundle), "--json", ok=False)
         self.assertFalse(json.loads(p.stdout)["ok"], "no created.json yet")
 
+    def test_list_missing_users(self):
+        self.run_tool("export", "--bundle", str(self.bundle))
+        p = self.run_tool("import", "--bundle", str(self.bundle), "--apply", "--invite-missing", "--json")
+        self.assertIn("no longer sends invitations", p.stderr, "old flag name still works, with a note")
+        res = json.loads(p.stdout)
+        self.assertTrue(res["ok"], "a run never fails because of invites")
+        self.assertEqual([m["email"] for m in res["missing_users"]], ["dana@x.io"])
+        self.assertTrue(res["missing_users"][0]["used_in"], "says where the missing user is needed")
+        self.assertEqual((self.bundle / "users-to-invite.txt").read_text(), "dana@x.io\n")
+        report = (self.bundle / "report.md").read_text()
+        self.assertIn("## Users to invite", report)
+        self.assertIn("- dana@x.io: ", report)
+        # invite_emails is never sent: the mock rejects it with 404 like the live API, and the run succeeded
+
     def test_refuses_same_org(self):
         self.run_tool("export", "--bundle", str(self.bundle))
         p = self.run_tool("import", "--bundle", str(self.bundle), ok=False, FH_TARGET_TOKEN="src")

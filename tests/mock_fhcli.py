@@ -140,11 +140,12 @@ if op == "create_lifecycle_milestone":
         m["position"] = i
     save(); out(o); sys.exit()
 if op == "create_team":
-    o = new({k: v for k, v in body.items() if k not in ("memberships", "invite_emails")})
+    if body.get("invite_emails"):   # as the live API answered in testing
+        fail('404 {"detail":"record not found"}')
+    o = new({k: v for k, v in body.items() if k != "memberships"})
     o["memberships"] = [{"user": {"id": m["user_id"]},
                          "default_incident_role": {"id": m["incident_role_id"]} if m.get("incident_role_id") else None}
                         for m in body.get("memberships", [])]
-    o["invited"] = body.get("invite_emails", [])
     db["teams"].append(o); save(); out(o); sys.exit()
 if op == "create_team_on_call_schedule":
     o = new({"name": body["name"], "description": body.get("description")})
